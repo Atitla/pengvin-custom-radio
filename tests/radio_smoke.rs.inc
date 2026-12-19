@@ -414,11 +414,16 @@ fn radio_smoke() {
         let (label, x, align) = TIME.lock().unwrap().clone().unwrap();
         assert_eq!(label, "0:01 / 0:02");
         assert!(x > bar[1].0 + bar[1].2 && align == 2);
+        let (title, center, top) = TRACK_TITLE.lock().unwrap().clone().unwrap();
+        assert_eq!(title, "0 tone");
+        assert!((center - 960.).abs() < 0.1);
+        assert!(top > bar[0].1 + 26.); // 16 px text and 10 px vertical padding
         // Scroll the custom tile one cell away while audio is still playing.
         let tile_x = CONTEXT + 0x3000 + 6 * 0x400 + 0x120;
         put(tile_x, &906f32.to_le_bytes());
         draw(&cb);
         assert!(TIME.lock().unwrap().is_none());
+        assert!(TRACK_TITLE.lock().unwrap().is_none());
         assert!(BAR.lock().unwrap().is_empty());
         put(tile_x, &1030f32.to_le_bytes());
         for state in [
@@ -435,6 +440,7 @@ fn radio_smoke() {
             assert_eq!(PAUSED.load(SeqCst), 1);
             draw(&cb);
             assert!(TIME.lock().unwrap().is_none());
+            assert!(TRACK_TITLE.lock().unwrap().is_none());
             assert!(BAR.lock().unwrap().is_empty());
             tick(Car, 4);
             assert_eq!(PAUSED.load(SeqCst), 0);
@@ -461,6 +467,7 @@ fn radio_smoke() {
             assert_eq!(PAUSED.load(SeqCst), 0, "source {state:?}");
             draw(&cb);
             assert!(TIME.lock().unwrap().is_some());
+            assert_eq!(TRACK_TITLE.lock().unwrap().as_ref().unwrap().0, "0 tone");
         }
         assert_eq!(GAIN.load(SeqCst), 30); // half of the configured 60% at 21 m
         tick(Phone, 4);
@@ -502,6 +509,8 @@ fn radio_smoke() {
         }
         tick(Car, 4);
         assert!(TITLES.lock().unwrap().last().unwrap().ends_with("5 tone"));
+        draw(&cb);
+        assert_eq!(TRACK_TITLE.lock().unwrap().as_ref().unwrap().0, "5 tone");
         let before_next = TITLES.lock().unwrap().len();
         assert_eq!(sample(left), 0);
         assert_eq!(sample(left | input::PAD_B), input::PAD_B);
@@ -540,6 +549,7 @@ fn radio_smoke() {
         draw(&cb);
         assert!(LOGO.load(SeqCst) > 30);
         assert_eq!(SAMPLES.load(SeqCst), after);
+        assert!(TRACK_TITLE.lock().unwrap().is_none());
     });
     unsafe {
         (cb.shutdown.unwrap())(cb.user);
