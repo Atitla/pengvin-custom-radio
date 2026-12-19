@@ -96,15 +96,38 @@ fn radio_smoke() {
         }
         true
     }
+    static REBOUND: AtomicUsize = AtomicUsize::new(0);
+    static SHORTCUTS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn binding(
+        _: usize, id: u32, key: *mut actions::KeyChord, pad: *mut actions::PadChord,
+    ) -> bool {
+        let vk = match id {
+            1 => input::VK_RIGHT,
+            2 if REBOUND.load(SeqCst) != 0 => input::VK_G,
+            2 => input::VK_LEFT,
+            _ => return false,
+        };
+        unsafe {
+            *key = actions::KeyChord::new(vk, input::MOD_CTRL);
+            *pad = actions::PadChord::UNBOUND;
+        }
+        true
+    }
+    unsafe extern "C" fn display(_: usize, _: u32, buf: *mut u8, cap: usize) -> usize {
+        let text = b"Ctrl+G";
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), buf, cap.min(text.len())) };
+        text.len()
+    }
     unsafe extern "C" fn register(_: usize, desc: *const ActionDesc) -> u32 {
         let d = unsafe { &*desc };
         let callback = d.callback.map(|f| (f, d.user));
+        let ctrl = |vk| actions::KeyChord::new(vk, input::MOD_CTRL);
         match unsafe { d.id.text(64) } {
-            Some("next_track") if d.default_pad.buttons == 0 => {
+            Some("next_track") if d.default_pad.buttons == 0 && d.default_key == ctrl(input::VK_RIGHT) => {
                 *ACTION.lock().unwrap() = callback;
                 1
             }
-            Some("previous_track") if d.default_pad.buttons == 0 => {
+            Some("previous_track") if d.default_pad.buttons == 0 && d.default_key == ctrl(input::VK_LEFT) => {
                 *PREVIOUS.lock().unwrap() = callback;
                 2
             }
@@ -113,13 +136,16 @@ fn radio_smoke() {
     }
     unsafe extern "C" fn boolean(
         _: usize,
+        key: Utf8,
         _: Utf8,
         _: Utf8,
-        _: Utf8,
-        _: bool,
+        default: bool,
         _: Option<config::ConfigBoolFn>,
         _: usize,
     ) -> u32 {
+        if unsafe { key.text(64) } == Some("dpad_shortcuts") {
+            SHORTCUTS.store(default as usize, SeqCst);
+        }
         1
     }
     unsafe extern "C" fn integer(
@@ -191,6 +217,8 @@ fn radio_smoke() {
     host.config.get_bool = enabled;
     host.config.get_int = volume;
     host.actions.register = register;
+    host.actions_ext.get_binding = binding;
+    host.actions_ext.format_binding = display;
     host.audio.stream_open = open;
     host.audio.stream_write = write;
     host.audio.stream_queued = queued;
@@ -234,6 +262,15 @@ fn radio_smoke() {
     };
     // Finish shutdown before asserting, even if a check panics.
     let result = std::panic::catch_unwind(|| {
+        assert_eq!(SHORTCUTS.load(SeqCst), 1);
+        // No gameplay ticks or row selection changes between these renders.
+        draw(&cb);
+        assert!(TITLES.lock().unwrap().is_empty());
+        REBOUND.store(1, SeqCst);
+        draw(&cb);
+        assert_eq!(TITLES.lock().unwrap().pop().as_deref(), Some("Custom Radio · Previous song — Ctrl+G"));
+        draw(&cb);
+        assert!(TITLES.lock().unwrap().is_empty());
         tick(0, 3);
         let table = snapshot();
         let gap = 0x40 + 22 * 8;
