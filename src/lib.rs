@@ -8,13 +8,13 @@ mod station;
 mod vehicle;
 
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use pengvin_mod::actions::{ActionId, KeyChord, PadChord};
+use pengvin_mod::actions::{ActionId, KeyChord};
 use pengvin_mod::config::ConfigId;
-use pengvin_mod::input::{MOD_CTRL, PAD_B, PAD_DPAD_LEFT, PAD_X, VK_RIGHT};
+use pengvin_mod::input::{MOD_CTRL, PAD_B, PAD_DPAD_LEFT, PAD_X, Pad, VK_RIGHT};
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 use player::{Event, PengvinOutput};
 use vehicle::Vehicle;
@@ -22,6 +22,37 @@ use vehicle::Vehicle;
 struct Settings {
     enabled: ConfigId,
     volume: ConfigId,
+    shortcuts: ConfigId,
+}
+
+#[derive(Default)]
+struct Controls {
+    active: Option<Instant>,
+    pads: [Buttons; 8], // PengVIn MAX_PAD_SLOTS
+}
+
+#[derive(Default)]
+struct Buttons {
+    last: u32,
+    consumed: u32,
+}
+
+impl Buttons {
+    // PengVIn sorts PadChord buttons face-first. Require Left on the prior sample instead.
+    fn sample(&mut self, down: u32, active: bool) -> Option<Event> {
+        let last = std::mem::replace(&mut self.last, down);
+        self.consumed &= down;
+        if !active || down & last & PAD_DPAD_LEFT == 0 {
+            return None;
+        }
+        let pressed = down & !last & (PAD_X | PAD_B);
+        self.consumed |= pressed;
+        match pressed {
+            PAD_X => Some(Event::Previous),
+            PAD_B => Some(Event::Next),
+            _ => None,
+        }
+    }
 }
 
 struct Radio {
@@ -29,6 +60,7 @@ struct Radio {
     station: station::Station,
     vehicle: Vehicle,
     settings: OnceLock<Settings>,
+    controls: Mutex<Controls>,
     events: mpsc::Sender<Event>,
     stop_scan: mpsc::Sender<()>,
     workers: Vec<JoinHandle<()>>,
@@ -62,6 +94,7 @@ fn music_folder(package: &Path) -> Result<PathBuf, String> {
 }
 
 impl NativeMod for Radio {
+    const HAS_GAMEPAD_LISTENER: bool = true;
     const HAS_OVERLAY: bool = true;
     fn init(host: Host) -> Result<Self, String> {
         if host.title_timestamp() != 1794606036 || host.title_image_size() != 0x0b06d000 {
@@ -84,6 +117,7 @@ impl NativeMod for Radio {
             station: station::Station::new(host)?,
             vehicle,
             settings: OnceLock::new(),
+            controls: Mutex::default(),
             events,
             stop_scan,
             workers: vec![],
@@ -146,21 +180,43 @@ impl NativeMod for Radio {
                 0,
             )
             .ok_or("Could not register volume")?;
+        let shortcuts = cfg.register_bool(
+            "dpad_shortcuts", "D-pad Left shortcuts",
+            "Hold D-pad Left and tap X for previous or B for next. Disable to use custom bindings only.",
+            true, None, 0,
+        ).ok_or("Could not register controller setting")?;
         self.settings
-            .set(Settings { enabled, volume })
+            .set(Settings {
+                enabled,
+                volume,
+                shortcuts,
+            })
             .map_err(|_| "Already registered")?;
         host.actions()
             .action("next_track", "Next song")
             .default_key(KeyChord::new(VK_RIGHT, MOD_CTRL))
-            .default_pad(PadChord::new(PAD_DPAD_LEFT | PAD_B))
             .on_trigger(next_song, std::ptr::from_ref(self) as usize)
             .ok_or("Could not register next song")?;
         host.actions()
             .action("previous_track", "Previous song")
-            .default_pad(PadChord::new(PAD_DPAD_LEFT | PAD_X))
             .on_trigger(previous_song, std::ptr::from_ref(self) as usize)
             .ok_or("Could not register previous song")?;
         self.station.stage()
+    }
+
+    fn on_gamepad(&self, slot: u32, connected: bool, pad: &mut Pad) -> u32 {
+        let mut controls = self.controls.lock().unwrap();
+        let active = controls
+            .active
+            .is_some_and(|t| t.elapsed() < player::TICK_TIMEOUT);
+        let Some(buttons) = controls.pads.get_mut(slot as usize) else {
+            return 0;
+        };
+        let down = if connected { pad.buttons } else { 0 };
+        if let Some(event) = buttons.sample(down, active) {
+            let _ = self.events.send(event);
+        }
+        buttons.consumed
     }
 
     fn overlay(&self, surface: &pengvin_mod::overlay::Overlay) {
@@ -184,8 +240,11 @@ impl NativeMod for Radio {
         station::wheel::set_open(
             active && matches!(state, vehicle::State::Car { .. }) && self.station.wheel_open(),
         );
+        let time = Instant::now();
+        self.controls.lock().unwrap().active =
+            (state.selected() && config.get_bool(settings.shortcuts)).then_some(time);
         let _ = self.events.send(Event::Tick {
-            time: Instant::now(),
+            time,
             state,
             volume: config.get_int(settings.volume),
         });

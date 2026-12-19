@@ -98,11 +98,11 @@ fn radio_smoke() {
         let d = unsafe { &*desc };
         let callback = d.callback.map(|f| (f, d.user));
         match unsafe { d.id.text(64) } {
-            Some("next_track") if d.default_pad.buttons == (input::PAD_DPAD_LEFT | input::PAD_B) => {
+            Some("next_track") if d.default_pad.buttons == 0 => {
                 *ACTION.lock().unwrap() = callback;
                 1
             }
-            Some("previous_track") if d.default_pad.buttons == (input::PAD_DPAD_LEFT | input::PAD_X) => {
+            Some("previous_track") if d.default_pad.buttons == 0 => {
                 *PREVIOUS.lock().unwrap() = callback;
                 2
             }
@@ -279,15 +279,26 @@ fn radio_smoke() {
         std::thread::sleep(Duration::from_millis(450));
         assert_eq!(PAUSED.load(SeqCst), 1);
         tick(6, 4);
-        let (previous, user) = PREVIOUS.lock().unwrap().unwrap();
-        unsafe { previous(user, 2) };
+        let sample = |buttons| {
+            let mut pad = Pad { buttons, ..Pad::default() };
+            unsafe { cb.on_gamepad.unwrap()(cb.user, 0, true, &mut pad) }
+        };
+        let left = input::PAD_DPAD_LEFT;
+        for face in [input::PAD_X, input::PAD_B] {
+            assert_eq!(sample(face), 0);
+            assert_eq!(sample(face | left), 0);
+            assert_eq!(sample(0), 0);
+        }
+        assert_eq!(sample(left), 0);
+        for _ in 0..4 {
+            assert_eq!(sample(left | input::PAD_X), input::PAD_X);
+        }
         tick(6, 4);
         assert!(TITLES.lock().unwrap().last().unwrap().ends_with("5 tone"));
         let before_next = TITLES.lock().unwrap().len();
-        let (skip, user) = ACTION.lock().unwrap().unwrap();
-        unsafe {
-            skip(user, 1);
-        }
+        assert_eq!(sample(left), 0);
+        assert_eq!(sample(left | input::PAD_B), input::PAD_B);
+        assert_eq!(sample(0), 0);
         for _ in 0..24 {
             tick(6, 1);
             draw(&cb);

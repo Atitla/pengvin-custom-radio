@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+pub const TICK_TIMEOUT: Duration = Duration::from_millis(350);
+
 pub enum Event {
     Library(Library),
     Warning(String),
@@ -215,7 +217,7 @@ impl Player {
         // Some pause screens suspend ticks entirely. Never play indefinitely on a stale tick.
         let play = self
             .last_selected
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(350));
+            .is_some_and(|t| t.elapsed() < TICK_TIMEOUT);
         if self.playing != play {
             self.playing = play;
             out.log(
