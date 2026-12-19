@@ -1,0 +1,47 @@
+# Custom Radio for PengVIn
+
+Custom Radio 0.2.1 adds a 23rd station for music on your PC. The 22 original stations keep their positions. **Off silences local music**, even if the car remembers Custom Radio. This Linux x86-64 preview targets GTA VI 1.0.2.1 and PengVIn mod ABI 1.4.
+
+## Install
+
+1. Close the game. Find your mods folder in **PengVIn Launcher → Mods**.
+2. Extract the ZIP directly there. You should see `custom-radio/mod.toml`, `custom-radio/libcustom_radio.so` and an empty **Custom Radio Music** folder beside `custom-radio`.
+3. Put your music in **Custom Radio Music**. Album subfolders work. To use an existing library instead, create `custom-radio/music-folder.txt` with its full Linux path on one line, for example `/home/you/Music`. Use the actual path without quotes or `~`. Restart after changing this file.
+4. Enable **Custom Radio** in the launcher and start the game normally. In a car with a radio, turn the radio on and select **Custom Radio** at the end of the station list.
+
+Use only one mod that adds a radio station at a time. PengVIn’s Spotify Radio example needs the same slot. If the stock list is incompatible, Custom Radio leaves it alone.
+
+## Controls and artwork
+
+- Select **Off**, tune an original station or leave the vehicle to pause local music. Return to Custom Radio to resume. The old Ctrl + F8 override has been removed.
+- **Ctrl + Right** skips while playing. Rebind it or change the volume under **Pause → Settings → PengVIn → Mods**. Turning off **Play local music** mutes the station. To remove the station, disable the package in the launcher before starting the game.
+- The wheel shows the first track’s cover before playback, then the current track’s cover. It prefers a front cover and crops a supported embedded JPEG or PNG to a square. A **MOD** logo appears while loading or when no usable artwork is available. The mod reads artwork locally and keeps thumbnails in memory.
+
+## Music
+
+- Tracks play in path order and loop. A notification shows the filename without its extension.
+- The scanner checks once per second. New or replaced files need two matching scans. It skips hidden entries and nested symlinks. Removing the current file advances playback. The mod never edits or deletes songs.
+- Supports common mono and stereo MP3, FLAC, PCM WAV, Ogg Vorbis, AAC and AAC in M4A. Unsupported codecs or broken tracks are skipped. Check `.pengvin/logs/custom-radio.log` under the mods folder for the music path, track count and errors.
+- Playback uses a separate PengVIn audio stream. This build has no game-world acoustics or streaming services. It needs no separate VISE install or external audio player.
+
+To update, extract the new ZIP over the same files. To uninstall, close the game and remove only the **custom-radio** package directory. Keep **Custom Radio Music** and any existing library.
+
+Output is converted to 48 kHz stereo for PengVIn’s shared audio stream. The log shows radio state changes, the stream format and the first accepted write.
+
+## Build from source
+
+Use Linux x86-64, Rust with Cargo (tested with 1.99.1), and Python 3. Place a PengVIn source checkout beside this repository, with its SDK at `../PengVIn/crates/pengvin-mod`. The tested revision is `bd66bedcb0c35edd55cee7e90a3a0a9e207dce47` from Radicle repository `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`. The smoke test also uses PengVIn’s station example and FFmpeg to simulate the wheel and generate test tracks.
+
+Run these commands from the mod repository.
+
+```sh
+cargo test --locked
+python3 tests/smoke.py
+python3 package.py
+```
+
+The installer archive is written to `../custom-radio-linux-x86_64.zip`. Use that ZIP for installation. GitHub’s source archive contains the source code only.
+
+## Credits
+
+The original [GTA6 Custom Radio project](https://github.com/kunaiss/GTA-6-Custom-Radio-Station) inspired this port. The Rust mod is licensed under GPL-3.0-or-later. Station registration, label handling and wheel measurement adapt PengVIn’s GPL-3.0-or-later Spotify Radio example at bd66bedcb0c35edd55cee7e90a3a0a9e207dce47. The mod uses PengVIn’s Rust SDK, Symphonia, Rubato and image. The ZIP includes dependency notices and the GPL text in licenses/pengvin-mod/. It contains no game files or music.

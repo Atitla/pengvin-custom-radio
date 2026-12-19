@@ -1,0 +1,6 @@
+name = "Custom Radio"
+version = "0.2.1"
+description = "Adds Custom Radio to the vehicle radio wheel for local music."
+library = "libcustom_radio.so"
+enabled = false
+abi = "1.4"

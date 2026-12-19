@@ -1,0 +1,17 @@
+[package]
+name = "custom-radio"
+version = "0.2.1"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+rubato = { version = "0.16.2", default-features = false }
+pengvin-mod = { path = "../PengVIn/crates/pengvin-mod" }
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "flac", "pcm", "wav", "ogg", "vorbis", "isomp4", "aac"] }
+
+[workspace]

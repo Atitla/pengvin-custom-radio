@@ -1,0 +1,16 @@
+/target/
+__pycache__/
+
+# Local library, player settings and build artifacts
+/music-folder.txt
+/Custom Radio Music/
+/.pengvin/
+*.so
+*.zip
+*.flac
+*.mp3
+*.wav
+*.ogg
+*.oga
+*.aac
+*.m4a

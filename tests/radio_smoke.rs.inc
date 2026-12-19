@@ -1,0 +1,333 @@
+// Compiled inside a temporary copy of pengvin-mod's test module by smoke.py.
+#[test]
+fn radio_smoke() {
+    use std::{
+        ffi::c_void,
+        sync::atomic::{AtomicUsize, Ordering::*},
+        time::Duration,
+    };
+    unsafe extern "C" {
+        fn dlopen(name: *const i8, flags: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, name: *const i8) -> *mut c_void;
+    }
+    static STATION: AtomicUsize = AtomicUsize::new(0);
+    static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+    static PAUSED: AtomicUsize = AtomicUsize::new(0);
+    static CLOSED: AtomicUsize = AtomicUsize::new(0);
+    static TITLES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    // wheel mock functions inserted by smoke.py
+    // WHEEL_MOCK
+    static ACTION: Mutex<Option<(actions::ActionFn, usize)>> = Mutex::new(None);
+
+    unsafe extern "C" fn resolve(name: Utf8) -> u64 {
+        match unsafe { name.text(128) }.unwrap_or("") {
+            "PLAYER::PLAYER_PED_ID" => 1,
+            "PED::IS_PED_SITTING_IN_ANY_VEHICLE" => 2,
+            "AUDIO::DOES_PLAYER_VEH_HAVE_RADIO" => 3,
+            "AUDIO::IS_RADIO_RETUNING" => 4,
+            "AUDIO::GET_RADIO_STATION_NAME" => 5,
+            "AUDIO::GET_PLAYER_RADIO_STATION_INDEX" => 6,
+            "AUDIO::_GET_LOCAL_PLAYER_RADIO_IS_ON" => 7,
+            "MISC::GET_FRAME_TIME" => 8,
+            "PED::GET_VEHICLE_PED_IS_USING" => 9,
+            "AUDIO::_GET_ENTITY_RADIO_IS_ON" => 10,
+            "AUDIO::GET_NUM_UNLOCKED_RADIO_STATIONS" => 11,
+            _ => 0,
+        }
+    }
+    extern "C" fn exists(id: u64) -> bool {
+        (1..=11).contains(&id)
+    }
+    extern "C" fn script() -> bool {
+        true
+    }
+    unsafe extern "C" fn invoke(
+        id: u64,
+        args: *const u64,
+        n: usize,
+        out: *mut u64,
+        cap: usize,
+    ) -> bool {
+        let state = STATION.load(SeqCst);
+        let value = match id {
+            1 if cap == 2 => {
+                unsafe {
+                    *out.add(1) = 42;
+                }
+                1
+            }
+            2 if n == 2 && unsafe { *args.add(1) } == 42 => (state != 2) as u64,
+            3 => (state != 3) as u64,
+            4 => (state == 4) as u64,
+            5 if n == 1 => {
+                if unsafe { *args } == 22 && state != 7 {
+                    0x4d4f4446
+                } else {
+                    123
+                }
+            }
+            6 => match state {
+                0 => 255,
+                1 => 2,
+                _ => 22,
+            },
+            11 => 22,
+            7 => (state == 1) as u64,
+            8 => (1f32 / 60.).to_bits() as u64,
+            9 if n == 3
+                && cap == 2
+                && unsafe { std::slice::from_raw_parts(args, 3) } == [1, 42, 0] =>
+            {
+                unsafe {
+                    *out.add(1) = 77;
+                }
+                8
+            }
+            10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [8, 77, 0] => {
+                (!matches!(state, 0 | 5)) as u64
+            }
+            _ => return false,
+        };
+        unsafe {
+            *out = value;
+        }
+        true
+    }
+    unsafe extern "C" fn register(_: usize, desc: *const ActionDesc) -> u32 {
+        let d = unsafe { &*desc };
+        if unsafe { d.id.text(64) } == Some("manual_playback") {
+            return 0;
+        }
+        *ACTION.lock().unwrap() = d.callback.map(|f| (f, d.user));
+        1
+    }
+    unsafe extern "C" fn boolean(
+        _: usize,
+        _: Utf8,
+        _: Utf8,
+        _: Utf8,
+        _: bool,
+        _: Option<config::ConfigBoolFn>,
+        _: usize,
+    ) -> u32 {
+        1
+    }
+    unsafe extern "C" fn integer(
+        _: usize,
+        _: Utf8,
+        _: Utf8,
+        _: Utf8,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: Option<config::ConfigIntFn>,
+        _: usize,
+    ) -> u32 {
+        2
+    }
+    extern "C" fn enabled(_: usize, _: u32) -> bool {
+        true
+    }
+    extern "C" fn volume(_: usize, _: u32) -> i64 {
+        60
+    }
+    unsafe extern "C" fn open(_: usize, rate: u32, channels: u16, gain: f32) -> u32 {
+        u32::from(rate == 48000 && channels == 2 && gain == 0.6)
+    }
+    unsafe extern "C" fn write(_: usize, _: u32, data: *const f32, n: usize) -> usize {
+        let accepted = n.min(256);
+        let pcm = unsafe { std::slice::from_raw_parts(data, accepted) };
+        if pcm.iter().any(|s| s.abs() > 0.001) {
+            SAMPLES.fetch_add(accepted, SeqCst);
+        }
+        accepted
+    }
+    unsafe extern "C" fn queued(_: usize, _: u32) -> usize {
+        // Hold the first song in the queue until the next-song command.
+        if CLOSED.load(SeqCst) == 0 && SAMPLES.load(SeqCst) > 4000 {
+            5000
+        } else {
+            0
+        }
+    }
+    unsafe extern "C" fn pause(_: usize, _: u32, b: bool) -> bool {
+        PAUSED.store(b as usize, SeqCst);
+        true
+    }
+    unsafe extern "C" fn close(_: usize, _: u32) {
+        CLOSED.fetch_add(1, SeqCst);
+    }
+    unsafe extern "C" fn toast(_: usize, text: Utf8, _: u32) {
+        TITLES
+            .lock()
+            .unwrap()
+            .push(unsafe { text.text(512) }.unwrap_or("").into());
+    }
+    let log = MockLog::new();
+    let mut host = mock_host_api(&log);
+    setup();
+    host.memory.read = read_mem;
+    host.memory.write = write_mem;
+    host.memory.call_win64 = call;
+    host.hooks.stage_entry = stage;
+    host.mod_dir = Utf8::new("mods/custom-radio");
+    host.natives.resolve = resolve;
+    host.natives.exists = exists;
+    host.natives.invoke = invoke;
+    host.natives.on_script_thread = script;
+    host.config.register_bool = boolean;
+    host.config.register_int = integer;
+    host.config.get_bool = enabled;
+    host.config.get_int = volume;
+    host.actions.register = register;
+    host.audio.stream_open = open;
+    host.audio.stream_write = write;
+    host.audio.stream_queued = queued;
+    host.audio.stream_set_paused = pause;
+    host.audio.stream_close = close;
+    host.toast = toast;
+    let mut cb = ModCallbacks::default();
+    let lib = unsafe { dlopen(c"./libcustom_radio.so".as_ptr(), 2) };
+    assert!(!lib.is_null());
+    let sym = unsafe { dlsym(lib, c"pengvin_mod_entry".as_ptr()) };
+    assert!(!sym.is_null());
+    let entry: EntryFn = unsafe { std::mem::transmute(sym) };
+    assert!(!unsafe { entry(&host, &mut cb) });
+    host.title_image_size = 0x0b06d000;
+    host.title_timestamp = 1794606036;
+    let original = snapshot();
+    // Reject a changed title before hooks or registry changes.
+    let site = BASE + 0x530d5e0;
+    put(site, &[0]);
+    assert!(!unsafe { entry(&host, &mut cb) });
+    setup();
+    for offset in [0x40, 0x840, 0x964] {
+        FAIL.store(MANAGER + offset, SeqCst);
+        assert!(unsafe { entry(&host, &mut cb) }, "{:?}", log.entries());
+        unsafe {
+            cb.tick.unwrap()(cb.user, 0, 0.02, true);
+            cb.shutdown.unwrap()(cb.user);
+        }
+        assert_eq!(FAIL.load(SeqCst), 0, "{:?}", log.entries());
+        assert_eq!(snapshot(), original);
+    }
+    assert!(unsafe { entry(&host, &mut cb) }, "{:?}", log.entries());
+    let tick = |state, count| {
+        STATION.store(state, SeqCst);
+        for i in 0..count {
+            unsafe {
+                (cb.tick.unwrap())(cb.user, i, 0.02, true);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // Finish shutdown before asserting, even if a check panics.
+    let result = std::panic::catch_unwind(|| {
+        tick(0, 3);
+        let table = snapshot();
+        let gap = 0x40 + 22 * 8;
+        assert_eq!(&table[0x40..gap], &original[0x40..gap]);
+        assert_eq!(
+            &table[gap..gap + 8],
+            &NEW.to_le_bytes(),
+            "{:?}",
+            log.entries()
+        );
+        assert_eq!(
+            &table[gap + 8..0x40 + 142 * 8],
+            &original[gap..0x40 + 141 * 8]
+        );
+        assert_eq!(&table[0x840..0x844], &142u32.to_le_bytes());
+        assert_eq!(&table[0x964..], &23u32.to_le_bytes());
+        check_label();
+        draw(&cb);
+        assert!(LOGO.load(SeqCst) > 30);
+        assert_eq!(ART.load(SeqCst), 0);
+        check_scroll(&cb);
+        assert_eq!(SAMPLES.load(SeqCst), 0);
+        std::fs::create_dir("mods/Custom Radio Music/album").unwrap();
+        std::fs::write("mods/Custom Radio Music/album/00.mp3", b"broken").unwrap();
+        let formats = ["wav", "flac", "mp3", "ogg", "m4a", "aac"];
+        for (i, ext) in formats.iter().enumerate() {
+            std::fs::copy(
+                format!("tone.{ext}"),
+                format!("mods/Custom Radio Music/album/{i} tone.{ext}"),
+            )
+            .unwrap();
+        }
+        tick(1, 115);
+        assert_eq!(SAMPLES.load(SeqCst), 0);
+        tick(5, 4); // Off, but retaining the custom index
+        assert_eq!(SAMPLES.load(SeqCst), 0);
+        tick(6, 10);
+        assert!(SAMPLES.load(SeqCst) > 4000);
+        for state in [0, 1, 2, 3, 4, 5, 7] {
+            tick(state, 4);
+            assert_eq!(PAUSED.load(SeqCst), 1);
+            tick(6, 4);
+            assert_eq!(PAUSED.load(SeqCst), 0);
+        }
+        std::thread::sleep(Duration::from_millis(450));
+        assert_eq!(PAUSED.load(SeqCst), 1);
+        tick(6, 4);
+        let (skip, user) = ACTION.lock().unwrap().unwrap();
+        unsafe {
+            skip(user, 1);
+        }
+        for _ in 0..24 {
+            tick(6, 1);
+            draw(&cb);
+        }
+        assert!(ART.load(SeqCst) > 0, "{:?}", log.entries());
+        let titles = TITLES.lock().unwrap().clone();
+        println!("Track notifications: {:?}", &titles[..titles.len().min(9)]);
+        assert!(
+            log.entries()
+                .iter()
+                .any(|(_, line)| line.contains("First stream write accepted 256 samples"))
+        );
+        assert!(
+            log.entries()
+                .iter()
+                .any(|(_, line)| line.contains("Skipping") && line.contains("00.mp3"))
+        );
+        for i in 0..formats.len() {
+            assert!(
+                titles.iter().any(|s| s.ends_with(&format!("{i} tone"))),
+                "missing {}",
+                formats[i]
+            );
+        }
+        assert!(SAMPLES.load(SeqCst) > 90000);
+        std::fs::remove_dir_all("mods/Custom Radio Music/album").unwrap();
+        tick(6, 60);
+        let after = SAMPLES.load(SeqCst);
+        tick(6, 6);
+        LOGO.store(0, SeqCst);
+        draw(&cb);
+        assert!(LOGO.load(SeqCst) > 30);
+        assert_eq!(SAMPLES.load(SeqCst), after);
+    });
+    unsafe {
+        (cb.shutdown.unwrap())(cb.user);
+    }
+    result.unwrap();
+    assert_eq!(snapshot(), original);
+    // Never restore our snapshot over another mod's later change.
+    STATION.store(0, SeqCst);
+    assert!(unsafe { entry(&host, &mut cb) });
+    unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
+    ptr(MANAGER + 0x40 + 22 * 8, NEW + 0x100);
+    let changed = snapshot();
+    unsafe {
+        cb.tick.unwrap()(cb.user, 1, 0.02, true);
+        cb.shutdown.unwrap()(cb.user)
+    };
+    assert_eq!(snapshot(), changed);
+    assert!(
+        log.entries()
+            .iter()
+            .any(|(_, line)| line.contains("radio registry changed"))
+    );
+}
