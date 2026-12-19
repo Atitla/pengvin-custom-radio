@@ -2,6 +2,7 @@
 //! Adapted from PengVIn mods/spotify-radio/src/title.rs for the Rust 1.4 SDK.
 //! The title owns the receiver and station. We only supply the local audio.
 mod label;
+pub(crate) mod speakers;
 pub mod wheel;
 use pengvin_mod::{Host, LogLevel};
 use std::sync::{
@@ -187,6 +188,10 @@ impl Station {
             return Err("Could not stage station label and layout callbacks".into());
         }
         *LIVE.write().map_err(|_| "Station callbacks unavailable")? = Some(*s);
+        if !speakers::stage(s) {
+            s.host
+                .log(LogLevel::Warn, "World radio detection unavailable");
+        }
         Ok(())
     }
     pub fn active(&self) -> bool {
@@ -220,6 +225,7 @@ impl Drop for Station {
     fn drop(&mut self) {
         HOOK_GATE.store(0, Ordering::Release);
         *LIVE.write().unwrap_or_else(|e| e.into_inner()) = None;
+        speakers::stop();
         self.registry
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())

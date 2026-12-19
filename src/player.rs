@@ -1,10 +1,13 @@
 //! Own the queue, decoder and PengVIn stream on one worker.
-use crate::{decode::Song, library::Library, mix::RATE, vehicle::State};
+use crate::station::wheel;
+use crate::{decode::Song, library::Library, mix::RATE, receiver::State};
 use pengvin_mod::{Host, LogLevel};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+
+pub const TICK_TIMEOUT: Duration = Duration::from_millis(350);
 
 pub enum Event {
     Library(Library),
@@ -15,6 +18,7 @@ pub enum Event {
         volume: i64,
     },
     Next,
+    Previous,
     Stop,
 }
 
@@ -71,6 +75,7 @@ struct Player {
     files: Library,
     failed: Library,
     cursor: PathBuf,
+    backwards: bool,
     song: Option<Song>,
     last_selected: Option<Instant>,
     playing: bool,
@@ -84,6 +89,7 @@ struct Player {
 impl Player {
     fn finish(&mut self, out: &mut PengvinOutput) {
         if self.song.take().is_some() {
+            wheel::set_progress(None);
             out.close();
         }
     }
@@ -108,7 +114,12 @@ impl Player {
                 state,
                 volume,
             } => {
-                if self.previous != Some(state) {
+                if self.previous != Some(state)
+                    && !matches!(
+                        (self.previous, state),
+                        (Some(State::Speaker(_)), State::Speaker(_))
+                    )
+                {
                     out.log(
                         LogLevel::Info,
                         &format!("Radio state {state:?}, volume {volume}%"),
@@ -116,14 +127,17 @@ impl Player {
                     self.previous = Some(state);
                 }
                 self.last_selected = state.selected().then_some(time);
-                let gain = volume.clamp(0, 100) as f32 / 100.0;
+                let gain = volume.clamp(0, 100) as f32 / 100.0 * state.gain();
                 if self.gain != gain && self.song.is_some() {
                     out.volume(gain);
                 }
                 self.gain = gain;
             }
-            Event::Next if self.playing => self.finish(out),
-            Event::Next | Event::Stop => (),
+            Event::Next | Event::Previous if self.playing => {
+                self.backwards = matches!(event, Event::Previous);
+                self.finish(out);
+            }
+            Event::Next | Event::Previous | Event::Stop => (),
         }
     }
 
@@ -139,6 +153,14 @@ impl Player {
     }
 
     fn next(&self) -> Option<(&PathBuf, &crate::library::Stamp)> {
+        if self.backwards {
+            return self
+                .files
+                .range::<PathBuf, _>(..&self.cursor)
+                .rev()
+                .chain(self.files.iter().rev())
+                .find(|(path, _)| !self.failed.contains_key(*path));
+        }
         self.files
             .range::<PathBuf, _>((Excluded(&self.cursor), Unbounded))
             .chain(&self.files)
@@ -188,6 +210,8 @@ impl Player {
                 self.gain
             ),
         );
+        // Keep searching backwards through bad files, then resume normal play.
+        self.backwards = false;
         self.first_write = true;
         self.song = Some(song);
         self.update_art(out);
@@ -200,7 +224,7 @@ impl Player {
         // Some pause screens suspend ticks entirely. Never play indefinitely on a stale tick.
         let play = self
             .last_selected
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(350));
+            .is_some_and(|t| t.elapsed() < TICK_TIMEOUT);
         if self.playing != play {
             self.playing = play;
             out.log(
@@ -213,6 +237,9 @@ impl Player {
             );
             if self.song.is_some() {
                 out.pause(!play);
+                if !play {
+                    wheel::set_progress(None);
+                }
             }
             if play && self.files.is_empty() {
                 out.announce("Music folder is empty");
@@ -226,8 +253,11 @@ impl Player {
         }
         let Some(song) = &mut self.song else { return };
         // queued() counts frames. write() returns individual interleaved samples.
-        for _ in 0..32 {
+        for i in 0..32 {
             let queued = out.queued();
+            if i == 0 {
+                wheel::set_progress(Some(song.progress(queued)));
+            }
             if queued >= RATE as usize / 12 {
                 break;
             }

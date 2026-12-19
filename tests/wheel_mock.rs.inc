@@ -10,6 +10,7 @@ static FAIL: AtomicUsize = AtomicUsize::new(0);
 static POS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 static LOGO: AtomicUsize = AtomicUsize::new(0);
 static ART: AtomicUsize = AtomicUsize::new(0);
+static SPEAKER: Mutex<Option<HookCallback>> = Mutex::new(None);
 static LABELS: Mutex<Option<(HookCallback, HookCallback)>> = Mutex::new(None);
 static LAYOUT: Mutex<Option<(HookCallback, HookCallback)>> = Mutex::new(None);
 fn put(addr: usize, data: &[u8]) {
@@ -96,6 +97,7 @@ unsafe extern "C" fn stage(
         return false;
     }
     match (addr - BASE, len, before, after) {
+        (0x4bf73e0, 5, Some(b), None) => *SPEAKER.lock().unwrap() = Some(b),
         (0x4ffe10, 5, Some(b), Some(a)) => *LABELS.lock().unwrap() = Some((b, a)),
         (0x530d5e0, 7, Some(b), Some(a)) => *LAYOUT.lock().unwrap() = Some((b, a)),
         _ => return false,
@@ -105,6 +107,7 @@ unsafe extern "C" fn stage(
 fn setup() {
     IMAGE.lock().unwrap().resize(0xb06d000, 0);
     include!("checks.rs");
+    put(BASE + 0x4bf73e0, &[0x56,0x48,0x83,0xec,0x40,0x83,0x79,0x10,0]);
     ptr(BASE + 0xab5cdf8, MANAGER);
     num(MANAGER + 0x840, 141);
     num(MANAGER + 0x964, 22);
@@ -197,11 +200,26 @@ fn check_label() {
         b"Custom Radio"
     );
 }
+static BAR: Mutex<Vec<(f32, f32, f32)>> = Mutex::new(Vec::new());
+static TIME: Mutex<Option<(String, f32, i32)>> = Mutex::new(None);
+unsafe extern "C" fn measure_time(_: usize, _: Utf8, _: f32, w: *mut f32, h: *mut f32) {
+    unsafe {
+        *w = 96.;
+        *h = 16.;
+    }
+}
+unsafe extern "C" fn draw_time(
+    _: usize, x: f32, _: f32, label: Utf8, _: f32,
+    _: f32, _: f32, _: f32, _: f32, align: i32,
+) {
+    let text = unsafe { label.text(128) }.unwrap_or_default();
+    *TIME.lock().unwrap() = Some((text.to_owned(), x, align));
+}
 unsafe extern "C" fn rect(
     _: usize,
     x: f32,
-    _: f32,
-    _: f32,
+    y: f32,
+    w: f32,
     _: f32,
     _: f32,
     _: f32,
@@ -209,6 +227,10 @@ unsafe extern "C" fn rect(
     _: f32,
     _: f32,
 ) {
+    if y > 148. {
+        BAR.lock().unwrap().push((x, y, w));
+        return;
+    }
     if LOGO.fetch_add(1, SeqCst) == 0 {
         POS.lock().unwrap().push(x);
     }
@@ -254,6 +276,10 @@ unsafe extern "C" fn art(
 }
 fn draw(cb: &ModCallbacks) {
     let mut o = dummy_overlay();
+    BAR.lock().unwrap().clear();
+    *TIME.lock().unwrap() = None;
+    o.text = draw_time;
+    o.measure = measure_time;
     o.rect = rect;
     o.image_load_memory = upload;
     o.image_draw_memory = art;

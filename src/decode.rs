@@ -12,6 +12,12 @@ use symphonia::core::{
     probe::Hint,
 };
 
+#[derive(Clone, Copy)]
+pub struct Progress {
+    pub elapsed: f64,
+    pub duration: Option<f64>,
+}
+
 pub struct Song {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
@@ -22,6 +28,8 @@ pub struct Song {
     stereo: Vec<f32>,
     offset: usize,
     ended: bool,
+    written_samples: u64,
+    duration: Option<f64>,
 }
 
 pub fn probe(path: &Path) -> Result<symphonia::core::probe::ProbeResult, Error> {
@@ -45,6 +53,15 @@ impl Song {
             .default_track()
             .ok_or(Error::Unsupported("no default track"))?;
         let id = track.id;
+        let params = &track.codec_params;
+        let duration = params.n_frames.filter(|&n| n > 0).and_then(|n| {
+            let seconds = if let Some(base) = params.time_base {
+                n as f64 * f64::from(base.numer) / f64::from(base.denom)
+            } else {
+                n as f64 / f64::from(params.sample_rate?)
+            };
+            (seconds.is_finite() && seconds > 0.).then_some(seconds)
+        });
         let decoder =
             symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
         let mut song = Self {
@@ -60,6 +77,8 @@ impl Song {
             stereo: Vec::new(),
             offset: 0,
             ended: false,
+            written_samples: 0,
+            duration,
         };
         if !song.refill()? {
             return Err(Error::DecodeError("empty track"));
@@ -72,6 +91,15 @@ impl Song {
     }
     pub fn advance(&mut self, written: usize) {
         self.offset += written;
+        self.written_samples += written as u64;
+    }
+
+    pub fn progress(&self, queued_frames: usize) -> Progress {
+        let played = (self.written_samples / 2).saturating_sub(queued_frames as u64);
+        Progress {
+            elapsed: played as f64 / f64::from(RATE),
+            duration: self.duration,
+        }
     }
 
     pub fn refill(&mut self) -> Result<bool, Error> {

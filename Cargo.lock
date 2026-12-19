@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "custom-radio"
-version = "0.2.1"
+version = "0.2.2-preview.1"
 dependencies = [
  "image",
  "pengvin-mod",

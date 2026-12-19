@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Widget traversal adapted from PengVIn mods/spotify-radio/src/wheel.rs.
-//! Draw only in the empty tile of the visible 23-station carousel.
+//! Draw the custom tile and playback progress on the visible carousel.
 use super::{HOOK_GATE, LIVE, Ordering, Services};
+use crate::decode::Progress;
 use pengvin_mod::{hooks::Regs, overlay::Overlay};
 use std::{
     cell::RefCell,
@@ -401,6 +402,14 @@ pub fn publish(bytes: Vec<u8>) {
     }
 }
 
+static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+
+pub fn set_progress(progress: Option<Progress>) {
+    if let Ok(mut current) = PROGRESS.lock() {
+        *current = progress;
+    }
+}
+
 pub fn draw(o: &Overlay) {
     if HOOK_GATE.load(Ordering::Acquire) == 0 || !OPEN.load(Ordering::Acquire) {
         return;
@@ -412,6 +421,12 @@ pub fn draw(o: &Overlay) {
         return;
     }
     let (r, c) = (t.rect, t.clip);
+    if t.offset().abs() < 0.025 {
+        let current = PROGRESS.lock().ok().and_then(|p| *p);
+        if let Some(progress) = current {
+            playback_bar(o, c, progress);
+        }
+    }
     let Ok(mut art) = ART.try_lock() else { return };
     if let Some(bytes) = art.pending.take() {
         if art.uploaded {
@@ -428,6 +443,69 @@ pub fn draw(o: &Overlay) {
         COVER_DRAWN.store(true, Ordering::Release);
     }
     o.pop_clip();
+}
+
+fn clock(seconds: u64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn time_label(progress: Progress) -> String {
+    let elapsed = clock(progress.elapsed as u64);
+    let total = progress
+        .duration
+        .map_or_else(|| "--:--".to_owned(), |d| clock(d.round() as u64));
+    format!("{elapsed} / {total}")
+}
+
+#[test]
+fn time_without_duration() {
+    assert_eq!(
+        time_label(Progress {
+            elapsed: 125.7,
+            duration: None
+        }),
+        "2:05 / --:--"
+    );
+}
+
+fn playback_bar(o: &Overlay, clip: Rect, progress: Progress) {
+    let label = time_label(progress);
+    let scale = clip.w * o.width / 612.;
+    let (text_w, text_h) = o.measure(&label, scale);
+    let width = 300. * scale;
+    let height = text_h + 10. * scale;
+    let x = (clip.x + clip.w * 0.5) * o.width - width * 0.5;
+    // Leave room for the native radio controls below the carousel.
+    let y = (clip.y + clip.h) * o.height + 58. * scale;
+    let pad = 12. * scale;
+    let track = width - 3. * pad - text_w;
+    if track <= 0. || y + height > o.height {
+        return;
+    }
+    let bar_y = y + height * 0.5 - 2. * scale;
+    o.rect(x, y, width, height, [0.04, 0.03, 0.09, 0.82], height * 0.5);
+    o.rect(
+        x + pad,
+        bar_y,
+        track,
+        4. * scale,
+        [1., 1., 1., 0.32],
+        2. * scale,
+    );
+    if let Some(duration) = progress.duration {
+        let fill = (progress.elapsed / duration).min(1.) as f32 * track;
+        if fill > 0. {
+            o.rect(
+                x + pad,
+                bar_y,
+                fill,
+                4. * scale,
+                [1., 0.78, 0.29, 1.],
+                2. * scale,
+            );
+        }
+    }
+    o.text(x + width - pad, y + 5. * scale, &label, scale, [1.; 4], 2);
 }
 
 // Original pixel lettering and sunset stripes, scalable even without textures.

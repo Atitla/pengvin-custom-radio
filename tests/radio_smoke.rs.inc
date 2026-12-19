@@ -12,11 +12,13 @@ fn radio_smoke() {
     }
     static STATION: AtomicUsize = AtomicUsize::new(0);
     static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+    static GAIN: AtomicUsize = AtomicUsize::new(0);
     static PAUSED: AtomicUsize = AtomicUsize::new(0);
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
     static TITLES: Mutex<Vec<String>> = Mutex::new(Vec::new());
     // wheel mock functions inserted by smoke.py
     // WHEEL_MOCK
+    static PREVIOUS: Mutex<Option<(actions::ActionFn, usize)>> = Mutex::new(None);
     static ACTION: Mutex<Option<(actions::ActionFn, usize)>> = Mutex::new(None);
 
     unsafe extern "C" fn resolve(name: Utf8) -> u64 {
@@ -32,11 +34,17 @@ fn radio_smoke() {
             "PED::GET_VEHICLE_PED_IS_USING" => 9,
             "AUDIO::_GET_ENTITY_RADIO_IS_ON" => 10,
             "AUDIO::GET_NUM_UNLOCKED_RADIO_STATIONS" => 11,
+            "MISC::_GET_PAUSE_STATE_FLAGS" => 12,
+            "AUDIO::_GET_PLAYER_RADIO_STATION_HASH" => 13,
+            "AUDIO::_GET_ENTITY_RADIO_STATION" => 14,
+            "ENTITY::DOES_ENTITY_EXIST" => 15,
+            "ENTITY::IS_ENTITY_AN_OBJECT" => 16,
+            "ENTITY::GET_ENTITY_COORDS" => 17,
             _ => 0,
         }
     }
     extern "C" fn exists(id: u64) -> bool {
-        (1..=11).contains(&id)
+        (1..=17).contains(&id)
     }
     extern "C" fn script() -> bool {
         true
@@ -56,9 +64,9 @@ fn radio_smoke() {
                 }
                 1
             }
-            2 if n == 2 && unsafe { *args.add(1) } == 42 => (state != 2) as u64,
+            2 if n == 2 && unsafe { *args.add(1) } == 42 => (!matches!(state, 2 | 9..)) as u64,
             3 => (state != 3) as u64,
-            4 => (state == 4) as u64,
+            4 => matches!(state, 4 | 12) as u64,
             5 if n == 1 => {
                 if unsafe { *args } == 22 && state != 7 {
                     0x4d4f4446
@@ -72,7 +80,8 @@ fn radio_smoke() {
                 _ => 22,
             },
             11 => 22,
-            7 => (state == 1) as u64,
+            12 if n == 0 => (state == 8) as u64, // Paused with Custom Radio still powered.
+            7 => matches!(state, 1 | 10 | 12 | 17) as u64,
             8 => (1f32 / 60.).to_bits() as u64,
             9 if n == 3
                 && cap == 2
@@ -82,6 +91,21 @@ fn radio_smoke() {
                     *out.add(1) = 77;
                 }
                 8
+            }
+            13 if n == 0 => if state == 17 { 123 } else { 0x4d4f4446 },
+            10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [1, 42, 0] =>
+                (state == 9) as u64,
+            10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [3, 99, 0] =>
+                matches!(state, 11 | 13..=15) as u64,
+            14 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [1, 42] => 0x4d4f4446,
+            14 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [3, 99] =>
+                if state == 14 { 123 } else { 0x4d4f4446 },
+            15 | 16 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [3, 99] =>
+                (state != 15) as u64,
+            17 if n == 3 && cap == 2 => {
+                let x = if unsafe { *args } == 1 { 0f32 } else if state == 13 { 45.0 } else { 21.0 };
+                unsafe { *out.add(1) = 0 };
+                x.to_bits() as u64
             }
             10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [8, 77, 0] => {
                 (!matches!(state, 0 | 5)) as u64
@@ -93,23 +117,56 @@ fn radio_smoke() {
         }
         true
     }
+    static REBOUND: AtomicUsize = AtomicUsize::new(0);
+    static SHORTCUTS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn binding(
+        _: usize, id: u32, key: *mut actions::KeyChord, pad: *mut actions::PadChord,
+    ) -> bool {
+        let vk = match id {
+            1 => input::VK_RIGHT,
+            2 if REBOUND.load(SeqCst) != 0 => input::VK_G,
+            2 => input::VK_LEFT,
+            _ => return false,
+        };
+        unsafe {
+            *key = actions::KeyChord::new(vk, input::MOD_CTRL);
+            *pad = actions::PadChord::UNBOUND;
+        }
+        true
+    }
+    unsafe extern "C" fn display(_: usize, _: u32, buf: *mut u8, cap: usize) -> usize {
+        let text = b"Ctrl+G";
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), buf, cap.min(text.len())) };
+        text.len()
+    }
     unsafe extern "C" fn register(_: usize, desc: *const ActionDesc) -> u32 {
         let d = unsafe { &*desc };
-        if unsafe { d.id.text(64) } == Some("manual_playback") {
-            return 0;
+        let callback = d.callback.map(|f| (f, d.user));
+        let ctrl = |vk| actions::KeyChord::new(vk, input::MOD_CTRL);
+        match unsafe { d.id.text(64) } {
+            Some("next_track") if d.default_pad.buttons == 0 && d.default_key == ctrl(input::VK_RIGHT) => {
+                *ACTION.lock().unwrap() = callback;
+                1
+            }
+            Some("previous_track") if d.default_pad.buttons == 0 && d.default_key == ctrl(input::VK_LEFT) => {
+                *PREVIOUS.lock().unwrap() = callback;
+                2
+            }
+            _ => 0,
         }
-        *ACTION.lock().unwrap() = d.callback.map(|f| (f, d.user));
-        1
     }
     unsafe extern "C" fn boolean(
         _: usize,
+        key: Utf8,
         _: Utf8,
         _: Utf8,
-        _: Utf8,
-        _: bool,
+        default: bool,
         _: Option<config::ConfigBoolFn>,
         _: usize,
     ) -> u32 {
+        if unsafe { key.text(64) } == Some("dpad_shortcuts") {
+            SHORTCUTS.store(default as usize, SeqCst);
+        }
         1
     }
     unsafe extern "C" fn integer(
@@ -144,12 +201,15 @@ fn radio_smoke() {
         accepted
     }
     unsafe extern "C" fn queued(_: usize, _: u32) -> usize {
-        // Hold the first song in the queue until the next-song command.
-        if CLOSED.load(SeqCst) == 0 && SAMPLES.load(SeqCst) > 4000 {
+        // Hold both tracks while testing previous and next.
+        if CLOSED.load(SeqCst) < 2 && SAMPLES.load(SeqCst) > 106_000 {
             5000
         } else {
             0
         }
+    }
+    unsafe extern "C" fn gain(_: usize, _: u32, value: f32) {
+        GAIN.store((100.0 * value).round() as usize, SeqCst);
     }
     unsafe extern "C" fn pause(_: usize, _: u32, b: bool) -> bool {
         PAUSED.store(b as usize, SeqCst);
@@ -181,9 +241,12 @@ fn radio_smoke() {
     host.config.get_bool = enabled;
     host.config.get_int = volume;
     host.actions.register = register;
+    host.actions_ext.get_binding = binding;
+    host.actions_ext.format_binding = display;
     host.audio.stream_open = open;
     host.audio.stream_write = write;
     host.audio.stream_queued = queued;
+    host.audio.stream_set_volume = gain;
     host.audio.stream_set_paused = pause;
     host.audio.stream_close = close;
     host.toast = toast;
@@ -224,6 +287,15 @@ fn radio_smoke() {
     };
     // Finish shutdown before asserting, even if a check panics.
     let result = std::panic::catch_unwind(|| {
+        assert_eq!(SHORTCUTS.load(SeqCst), 1);
+        // No gameplay ticks or row selection changes between these renders.
+        draw(&cb);
+        assert!(TITLES.lock().unwrap().is_empty());
+        REBOUND.store(1, SeqCst);
+        draw(&cb);
+        assert_eq!(TITLES.lock().unwrap().pop().as_deref(), Some("Custom Radio · Previous song — Ctrl+G"));
+        draw(&cb);
+        assert!(TITLES.lock().unwrap().is_empty());
         tick(0, 3);
         let table = snapshot();
         let gap = 0x40 + 22 * 8;
@@ -261,26 +333,94 @@ fn radio_smoke() {
         tick(5, 4); // Off, but retaining the custom index
         assert_eq!(SAMPLES.load(SeqCst), 0);
         tick(6, 10);
-        assert!(SAMPLES.load(SeqCst) > 4000);
-        for state in [0, 1, 2, 3, 4, 5, 7] {
+        assert!(SAMPLES.load(SeqCst) > 106_000);
+        draw(&cb);
+        let bar = BAR.lock().unwrap().clone();
+        assert_eq!(bar.len(), 3);
+        assert!((bar[0].0 + bar[0].2 / 2. - 960.).abs() < 0.1);
+        assert!((bar[0].1 - (148. + 58.)).abs() < 0.1);
+        // 106k accepted stereo samples minus 5k queued frames is half the WAV.
+        assert!((bar[2].2 / bar[1].2 - 0.5).abs() < 0.005);
+        let (label, x, align) = TIME.lock().unwrap().clone().unwrap();
+        assert_eq!(label, "0:01 / 0:02");
+        assert!(x > bar[1].0 + bar[1].2 && align == 2);
+        // Scroll the custom tile one cell away while audio is still playing.
+        let tile_x = CONTEXT + 0x3000 + 6 * 0x400 + 0x120;
+        put(tile_x, &906f32.to_le_bytes());
+        draw(&cb);
+        assert!(TIME.lock().unwrap().is_none());
+        assert!(BAR.lock().unwrap().is_empty());
+        put(tile_x, &1030f32.to_le_bytes());
+        for state in [0, 1, 2, 3, 4, 5, 7, 8] {
             tick(state, 4);
             assert_eq!(PAUSED.load(SeqCst), 1);
+            draw(&cb);
+            assert!(TIME.lock().unwrap().is_none());
+            assert!(BAR.lock().unwrap().is_empty());
             tick(6, 4);
             assert_eq!(PAUSED.load(SeqCst), 0);
         }
+        // The script passes the radio object's two-cell handle through RCX.
+        let ctx = BASE + 0x5000;
+        ptr(ctx, ctx + 32);
+        num(ctx + 16, 3);
+        ptr(ctx + 32, 3);
+        ptr(ctx + 40, 99);
+        let mut regs = Regs { rcx: ctx as u64, ..Default::default() };
+        unsafe { SPEAKER.lock().unwrap().unwrap()(0, &mut regs) };
+        // Headphones, phone, and a nearby stereo all share playback and art.
+        for state in [9, 10, 11] {
+            tick(2, 4);
+            assert_eq!(PAUSED.load(SeqCst), 1);
+            LOGO.store(0, SeqCst);
+            draw(&cb);
+            assert!(LOGO.load(SeqCst) > 30);
+            tick(state, 5);
+            assert_eq!(PAUSED.load(SeqCst), 0, "source {state}");
+            draw(&cb);
+            assert!(TIME.lock().unwrap().is_some());
+        }
+        assert_eq!(GAIN.load(SeqCst), 30); // half of the configured 60% at 21 m
+        tick(10, 4);
+        assert_eq!(GAIN.load(SeqCst), 60);
+        // Retuning, out of range, stock station, despawn, power off, stale ped hash.
+        for state in [12, 13, 14, 15, 16, 17] {
+            tick(11, 4);
+            assert_eq!(PAUSED.load(SeqCst), 0);
+            tick(state, 4);
+            assert_eq!(PAUSED.load(SeqCst), 1, "source {state}");
+        }
+        tick(9, 4);
         std::thread::sleep(Duration::from_millis(450));
         assert_eq!(PAUSED.load(SeqCst), 1);
         tick(6, 4);
-        let (skip, user) = ACTION.lock().unwrap().unwrap();
-        unsafe {
-            skip(user, 1);
+        let sample = |buttons| {
+            let mut pad = Pad { buttons, ..Pad::default() };
+            unsafe { cb.on_gamepad.unwrap()(cb.user, 0, true, &mut pad) }
+        };
+        let left = input::PAD_DPAD_LEFT;
+        for face in [input::PAD_X, input::PAD_B] {
+            assert_eq!(sample(face), 0);
+            assert_eq!(sample(face | left), 0);
+            assert_eq!(sample(0), 0);
         }
+        assert_eq!(sample(left), 0);
+        for _ in 0..4 {
+            assert_eq!(sample(left | input::PAD_X), input::PAD_X);
+        }
+        tick(6, 4);
+        assert!(TITLES.lock().unwrap().last().unwrap().ends_with("5 tone"));
+        let before_next = TITLES.lock().unwrap().len();
+        assert_eq!(sample(left), 0);
+        assert_eq!(sample(left | input::PAD_B), input::PAD_B);
+        assert_eq!(sample(0), 0);
         for _ in 0..24 {
             tick(6, 1);
             draw(&cb);
         }
         assert!(ART.load(SeqCst) > 0, "{:?}", log.entries());
         let titles = TITLES.lock().unwrap().clone();
+        assert!(titles[before_next].ends_with("0 tone"));
         println!("Track notifications: {:?}", &titles[..titles.len().min(9)]);
         assert!(
             log.entries()

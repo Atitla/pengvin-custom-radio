@@ -1,20 +1,27 @@
 # Custom Radio for PengVIn
 
-Custom Radio 0.2.1 adds a 23rd station for music on your PC. The 22 original stations keep their positions. **Off silences local music**, even if the car remembers Custom Radio. This Linux x86-64 preview targets GTA VI 1.0.2.1 and PengVIn mod ABI 1.4.
+Custom Radio 0.2.2-preview.1 adds a 23rd station for music on your PC. The 22 original stations keep their positions. **Off** silences that receiver even if it remembers Custom Radio. This Linux x86-64 preview targets GTA VI 1.0.2.1 and PengVIn mod ABI 1.4.
 
 ## Install
 
 1. Close the game. Find your mods folder in **PengVIn Launcher → Mods**.
 2. Extract the ZIP directly there. You should see `custom-radio/mod.toml`, `custom-radio/libcustom_radio.so` and an empty **Custom Radio Music** folder beside `custom-radio`.
 3. Put your music in **Custom Radio Music**. Album subfolders work. To use an existing library instead, create `custom-radio/music-folder.txt` with its full Linux path on one line, for example `/home/you/Music`. Use the actual path without quotes or `~`. Restart after changing this file.
-4. Enable **Custom Radio** in the launcher and start the game normally. In a car with a radio, turn the radio on and select **Custom Radio** at the end of the station list.
+4. Enable **Custom Radio** in the launcher and start the game normally. Turn on a vehicle radio, headphones, phone radio or an interactive stereo and select **Custom Radio** at the end of the station list.
 
 Use only one mod that adds a radio station at a time. PengVIn’s Spotify Radio example needs the same slot. If the stock list is incompatible, Custom Radio leaves it alone.
 
 ## Controls and artwork
 
-- Select **Off**, tune an original station or leave the vehicle to pause local music. Return to Custom Radio to resume. The old Ctrl + F8 override has been removed.
-- **Ctrl + Right** skips while playing. Rebind it or change the volume under **Pause → Settings → PengVIn → Mods**. Turning off **Play local music** mutes the station. To remove the station, disable the package in the launcher before starting the game.
+- Pausing the game also pauses the current track, including on the map and in settings. Unpause to pick up where you left off.
+- All receivers share one queue. Switch to **Off** or another station to stop that receiver. Return to Custom Radio to resume.
+- On foot, headphones and phone radio use the game’s personal radio. When it isn’t playing Custom Radio, you can hear the nearest powered stereo or portable speaker tuned to Custom Radio. Volume fades with distance and reaches silence at 40 metres. Entering a vehicle with its own radio switches to the vehicle receiver.
+- World playback covers interactive radio objects that the game registers. Fixed ambient sound sources and directional audio are unsupported.
+- While Custom Radio is playing, open the radio wheel to see a progress bar below the station selector. The time on the right shows elapsed time and total duration. If the file has no duration, the total reads `--:--`.
+- Press **Ctrl + Left** for the previous song or **Ctrl + Right** for the next.
+- On Xbox, hold **D-pad Left** first, then tap **X** for previous or **B** for next. You can keep Left held for repeated taps. These shortcuts are on by default and separate from the two controller bindings, which start unbound.
+- Under **Pause → Settings → PengVIn → Mods**, turn off **D-pad Left shortcuts** to use custom bindings only. A notification shows each changed binding immediately. PengVIn remembers saved bindings across updates. Reset each song action to restore its defaults.
+- You can also adjust volume or turn off **Play local music** there. To remove the station, disable the package in the launcher before starting the game.
 - The wheel shows the first track’s cover before playback, then the current track’s cover. It prefers a front cover and crops a supported embedded JPEG or PNG to a square. A **MOD** logo appears while loading or when no usable artwork is available. The mod reads artwork locally and keeps thumbnails in memory.
 
 ## Music
