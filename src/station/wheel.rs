@@ -475,7 +475,8 @@ fn playback_bar(o: &Overlay, clip: Rect, progress: Progress) {
     let width = 300. * scale;
     let height = text_h + 10. * scale;
     let x = (clip.x + clip.w * 0.5) * o.width - width * 0.5;
-    let y = (clip.y + clip.h) * o.height + 8. * scale;
+    // Leave room for the native radio controls below the carousel.
+    let y = (clip.y + clip.h) * o.height + 58. * scale;
     let pad = 12. * scale;
     let track = width - 3. * pad - text_w;
     if track <= 0. || y + height > o.height {

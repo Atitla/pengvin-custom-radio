@@ -266,6 +266,7 @@ fn radio_smoke() {
         let bar = BAR.lock().unwrap().clone();
         assert_eq!(bar.len(), 3);
         assert!((bar[0].0 + bar[0].2 / 2. - 960.).abs() < 0.1);
+        assert!((bar[0].1 - (148. + 58.)).abs() < 0.1);
         // 106k accepted stereo samples minus 5k queued frames is half the WAV.
         assert!((bar[2].2 / bar[1].2 - 0.5).abs() < 0.005);
         let (label, x, align) = TIME.lock().unwrap().clone().unwrap();
