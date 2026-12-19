@@ -12,9 +12,9 @@ use std::sync::{OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use pengvin_mod::actions::{ActionId, KeyChord};
+use pengvin_mod::actions::{ActionId, KeyChord, PadChord};
 use pengvin_mod::config::ConfigId;
-use pengvin_mod::input::{MOD_CTRL, VK_RIGHT};
+use pengvin_mod::input::{MOD_CTRL, PAD_B, PAD_DPAD_LEFT, PAD_X, VK_RIGHT};
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 use player::{Event, PengvinOutput};
 use vehicle::Vehicle;
@@ -152,8 +152,14 @@ impl NativeMod for Radio {
         host.actions()
             .action("next_track", "Next song")
             .default_key(KeyChord::new(VK_RIGHT, MOD_CTRL))
+            .default_pad(PadChord::new(PAD_DPAD_LEFT | PAD_B))
             .on_trigger(next_song, std::ptr::from_ref(self) as usize)
             .ok_or("Could not register next song")?;
+        host.actions()
+            .action("previous_track", "Previous song")
+            .default_pad(PadChord::new(PAD_DPAD_LEFT | PAD_X))
+            .on_trigger(previous_song, std::ptr::from_ref(self) as usize)
+            .ok_or("Could not register previous song")?;
         self.station.stage()
     }
 
@@ -187,10 +193,18 @@ impl NativeMod for Radio {
 }
 
 unsafe extern "C" fn next_song(user: usize, _: ActionId) {
+    unsafe { change_song(user, Event::Next) }
+}
+
+unsafe extern "C" fn previous_song(user: usize, _: ActionId) {
+    unsafe { change_song(user, Event::Previous) }
+}
+
+unsafe fn change_song(user: usize, event: Event) {
     // SAFETY: PengVIn keeps the registered Radio at a stable address through shutdown.
     let radio = unsafe { &*(user as *const Radio) };
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = radio.events.send(Event::Next);
+        let _ = radio.events.send(event);
     }));
 }
 

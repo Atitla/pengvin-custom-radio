@@ -17,6 +17,7 @@ fn radio_smoke() {
     static TITLES: Mutex<Vec<String>> = Mutex::new(Vec::new());
     // wheel mock functions inserted by smoke.py
     // WHEEL_MOCK
+    static PREVIOUS: Mutex<Option<(actions::ActionFn, usize)>> = Mutex::new(None);
     static ACTION: Mutex<Option<(actions::ActionFn, usize)>> = Mutex::new(None);
 
     unsafe extern "C" fn resolve(name: Utf8) -> u64 {
@@ -95,11 +96,18 @@ fn radio_smoke() {
     }
     unsafe extern "C" fn register(_: usize, desc: *const ActionDesc) -> u32 {
         let d = unsafe { &*desc };
-        if unsafe { d.id.text(64) } == Some("manual_playback") {
-            return 0;
+        let callback = d.callback.map(|f| (f, d.user));
+        match unsafe { d.id.text(64) } {
+            Some("next_track") if d.default_pad.buttons == (input::PAD_DPAD_LEFT | input::PAD_B) => {
+                *ACTION.lock().unwrap() = callback;
+                1
+            }
+            Some("previous_track") if d.default_pad.buttons == (input::PAD_DPAD_LEFT | input::PAD_X) => {
+                *PREVIOUS.lock().unwrap() = callback;
+                2
+            }
+            _ => 0,
         }
-        *ACTION.lock().unwrap() = d.callback.map(|f| (f, d.user));
-        1
     }
     unsafe extern "C" fn boolean(
         _: usize,
@@ -144,8 +152,8 @@ fn radio_smoke() {
         accepted
     }
     unsafe extern "C" fn queued(_: usize, _: u32) -> usize {
-        // Hold the first song in the queue until the next-song command.
-        if CLOSED.load(SeqCst) == 0 && SAMPLES.load(SeqCst) > 4000 {
+        // Hold both tracks while testing previous and next.
+        if CLOSED.load(SeqCst) < 2 && SAMPLES.load(SeqCst) > 4000 {
             5000
         } else {
             0
@@ -271,6 +279,11 @@ fn radio_smoke() {
         std::thread::sleep(Duration::from_millis(450));
         assert_eq!(PAUSED.load(SeqCst), 1);
         tick(6, 4);
+        let (previous, user) = PREVIOUS.lock().unwrap().unwrap();
+        unsafe { previous(user, 2) };
+        tick(6, 4);
+        assert!(TITLES.lock().unwrap().last().unwrap().ends_with("5 tone"));
+        let before_next = TITLES.lock().unwrap().len();
         let (skip, user) = ACTION.lock().unwrap().unwrap();
         unsafe {
             skip(user, 1);
@@ -281,6 +294,7 @@ fn radio_smoke() {
         }
         assert!(ART.load(SeqCst) > 0, "{:?}", log.entries());
         let titles = TITLES.lock().unwrap().clone();
+        assert!(titles[before_next].ends_with("0 tone"));
         println!("Track notifications: {:?}", &titles[..titles.len().min(9)]);
         assert!(
             log.entries()

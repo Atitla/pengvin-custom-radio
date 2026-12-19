@@ -15,6 +15,7 @@ pub enum Event {
         volume: i64,
     },
     Next,
+    Previous,
     Stop,
 }
 
@@ -71,6 +72,7 @@ struct Player {
     files: Library,
     failed: Library,
     cursor: PathBuf,
+    backwards: bool,
     song: Option<Song>,
     last_selected: Option<Instant>,
     playing: bool,
@@ -122,8 +124,11 @@ impl Player {
                 }
                 self.gain = gain;
             }
-            Event::Next if self.playing => self.finish(out),
-            Event::Next | Event::Stop => (),
+            Event::Next | Event::Previous if self.playing => {
+                self.backwards = matches!(event, Event::Previous);
+                self.finish(out);
+            }
+            Event::Next | Event::Previous | Event::Stop => (),
         }
     }
 
@@ -139,6 +144,14 @@ impl Player {
     }
 
     fn next(&self) -> Option<(&PathBuf, &crate::library::Stamp)> {
+        if self.backwards {
+            return self
+                .files
+                .range::<PathBuf, _>(..&self.cursor)
+                .rev()
+                .chain(self.files.iter().rev())
+                .find(|(path, _)| !self.failed.contains_key(*path));
+        }
         self.files
             .range::<PathBuf, _>((Excluded(&self.cursor), Unbounded))
             .chain(&self.files)
@@ -188,6 +201,8 @@ impl Player {
                 self.gain
             ),
         );
+        // Keep searching backwards through bad files, then resume normal play.
+        self.backwards = false;
         self.first_write = true;
         self.song = Some(song);
         self.update_art(out);
