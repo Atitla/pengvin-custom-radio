@@ -1,16 +1,20 @@
 //! Decode incrementally into the stereo mix used by PengVIn.
-use crate::mix::{Converter, RATE};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
+
 use symphonia::core::{
-    audio::{SampleBuffer, SignalSpec},
-    codecs::Decoder,
+    audio::{Channels, SampleBuffer, SignalSpec},
+    codecs::{CodecParameters, Decoder},
     errors::Error,
     formats::FormatReader,
     io::MediaSourceStream,
-    probe::Hint,
+    probe::{Hint, ProbeResult},
 };
+
+use crate::mix::{Converter, RATE};
+
+pub const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct Progress {
@@ -32,7 +36,7 @@ pub struct Song {
     duration: Option<f64>,
 }
 
-pub fn probe(path: &Path) -> Result<symphonia::core::probe::ProbeResult, Error> {
+pub fn probe(path: &Path) -> Result<ProbeResult, Error> {
     use symphonia::core::meta::{Limit, MetadataOptions};
     let stream = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
     let mut hint = Hint::new();
@@ -40,10 +44,20 @@ pub fn probe(path: &Path) -> Result<symphonia::core::probe::ProbeResult, Error> 
         hint.with_extension(ext);
     }
     let options = MetadataOptions {
-        limit_visual_bytes: Limit::Maximum(16 * 1024 * 1024),
+        limit_visual_bytes: Limit::Maximum(MAX_COVER_BYTES),
         ..Default::default()
     };
     symphonia::default::get_probe().format(&hint, stream, &Default::default(), &options)
+}
+
+fn track_duration(params: &CodecParameters) -> Option<f64> {
+    let frames = params.n_frames? as f64;
+    let seconds = if let Some(base) = params.time_base {
+        frames * f64::from(base.numer) / f64::from(base.denom)
+    } else {
+        frames / f64::from(params.sample_rate?)
+    };
+    (seconds.is_finite() && seconds > 0.).then_some(seconds)
 }
 
 impl Song {
@@ -53,26 +67,17 @@ impl Song {
             .default_track()
             .ok_or(Error::Unsupported("no default track"))?;
         let id = track.id;
-        let params = &track.codec_params;
-        let duration = params.n_frames.filter(|&n| n > 0).and_then(|n| {
-            let seconds = if let Some(base) = params.time_base {
-                n as f64 * f64::from(base.numer) / f64::from(base.denom)
-            } else {
-                n as f64 / f64::from(params.sample_rate?)
-            };
-            (seconds.is_finite() && seconds > 0.).then_some(seconds)
-        });
+        let duration = track_duration(&track.codec_params);
         let decoder =
             symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
+        // The first nonempty packet supplies the actual channel layout and rate.
+        let spec = SignalSpec::new(0, Channels::FRONT_LEFT);
         let mut song = Self {
             reader,
             decoder,
             id,
-            spec: SignalSpec::new(0, symphonia::core::audio::Channels::FRONT_LEFT),
-            buffer: SampleBuffer::new(
-                0,
-                SignalSpec::new(0, symphonia::core::audio::Channels::FRONT_LEFT),
-            ),
+            spec,
+            buffer: SampleBuffer::new(0, spec),
             mix: None,
             stereo: Vec::new(),
             offset: 0,
@@ -89,6 +94,7 @@ impl Song {
     pub fn samples(&self) -> &[f32] {
         &self.stereo[self.offset..]
     }
+
     pub fn advance(&mut self, written: usize) {
         self.offset += written;
         self.written_samples += written as u64;
@@ -102,6 +108,7 @@ impl Song {
         }
     }
 
+    /// Keep unread samples intact across partial host writes.
     pub fn refill(&mut self) -> Result<bool, Error> {
         if !self.samples().is_empty() {
             return Ok(true);
@@ -133,7 +140,8 @@ impl Song {
                 continue;
             }
             let spec = *audio.spec();
-            if !(1..=2).contains(&spec.channels.count()) || !(8000..=192000).contains(&spec.rate) {
+            if !(1..=2).contains(&spec.channels.count()) || !(8_000..=192_000).contains(&spec.rate)
+            {
                 return Err(Error::Unsupported("expected mono or stereo at 8–192 kHz"));
             }
             if self.spec.rate != 0 && spec != self.spec {
@@ -147,10 +155,10 @@ impl Song {
                 self.buffer = SampleBuffer::new(audio.capacity() as u64, spec);
             }
             self.buffer.copy_interleaved_ref(audio);
-            if !self.buffer.samples().iter().all(|s| s.is_finite()) {
+            let samples = self.buffer.samples();
+            if !samples.iter().all(|s| s.is_finite()) {
                 return Err(Error::DecodeError("invalid PCM"));
             }
-            let samples = self.buffer.samples();
             let channels = spec.channels.count();
             if let Some(mix) = &mut self.mix {
                 mix.push(samples, channels, &mut self.stereo)?;
@@ -166,6 +174,21 @@ impl Song {
         }
         Err(Error::DecodeError("too many empty or invalid packets"))
     }
+}
+
+#[test]
+fn duration_prefers_time_base_then_sample_rate() {
+    use symphonia::core::units::TimeBase;
+
+    let mut params = CodecParameters::new();
+    params.with_n_frames(96_000);
+    assert_eq!(track_duration(&params), None);
+    params.with_sample_rate(48_000);
+    assert_eq!(track_duration(&params), Some(2.0));
+    params.with_time_base(TimeBase::new(1, 24_000));
+    assert_eq!(track_duration(&params), Some(4.0));
+    params.with_n_frames(0);
+    assert_eq!(track_duration(&params), None);
 }
 
 #[test]

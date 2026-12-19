@@ -1,30 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Adapted from PengVIn mods/spotify-radio/src/station_label.rs.
 //! Borrow a localized label's vtable and encoding only for our own lookup.
-use super::{LIVE, STATION_KEY, Services, WKTT_KEY, checksum};
-use pengvin_mod::hooks::Regs;
 use std::{cell::RefCell, sync::OnceLock};
-thread_local! { static REQUESTS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) }; }
+
+use pengvin_mod::hooks::Regs;
+
+use super::{LIVE, STATION_KEY, Services, WKTT_KEY, checksum};
+
+// Pair nested lookups on each caller thread. Only the matching return gets our label.
+thread_local! {
+    static REQUESTS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+}
+
 #[repr(C)]
 struct Text {
     vtable: usize,
     text: usize,
 }
+
 static LABEL: OnceLock<Text> = OnceLock::new();
 static UTF8: &[u8] = b"Custom Radio\0";
 static UTF16: [u16; 13] = [67, 117, 115, 116, 111, 109, 32, 82, 97, 100, 105, 111, 0];
+
 pub(super) unsafe extern "C" fn before(_: usize, regs: *mut Regs) {
     let _ = std::panic::catch_unwind(|| {
         let regs = unsafe { &mut *regs };
         let ours = regs.rdx as u32 == STATION_KEY;
         if REQUESTS.try_with(|q| q.borrow_mut().push(ours)).is_ok() && ours {
-            regs.rdx = WKTT_KEY as u64;
+            regs.rdx = u64::from(WKTT_KEY);
         }
     });
 }
+
 pub(super) unsafe extern "C" fn after(_: usize, regs: *mut Regs) {
     let _ = std::panic::catch_unwind(|| {
-        if REQUESTS.try_with(|q| q.borrow_mut().pop()).ok() != Some(Some(true)) {
+        if !matches!(REQUESTS.try_with(|q| q.borrow_mut().pop()), Ok(Some(true))) {
             return;
         }
         let Ok(live) = LIVE.try_read() else { return };
@@ -35,6 +45,7 @@ pub(super) unsafe extern "C" fn after(_: usize, regs: *mut Regs) {
         }
     });
 }
+
 fn label(s: &Services, object: usize) -> Option<&'static Text> {
     if let Some(label) = LABEL.get() {
         return Some(label);
@@ -42,6 +53,7 @@ fn label(s: &Services, object: usize) -> Option<&'static Text> {
     let value = make_label(s, object)?;
     Some(LABEL.get_or_init(|| value))
 }
+
 fn make_label(s: &Services, object: usize) -> Option<Text> {
     let vtable = s.ptr(object)?;
     let end = s.base.checked_add(s.host.title_image_size() as usize)?;

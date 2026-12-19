@@ -10,7 +10,32 @@ fn radio_smoke() {
         fn dlopen(name: *const i8, flags: i32) -> *mut c_void;
         fn dlsym(handle: *mut c_void, name: *const i8) -> *mut c_void;
     }
-    static STATION: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Scenario {
+        Off,
+        Stock,
+        OnFoot,
+        NoReceiver,
+        CarRetuning,
+        OffWithIndex,
+        Car,
+        WrongKey,
+        GamePaused,
+        Headphones,
+        Phone,
+        Speaker,
+        PersonalRetuning,
+        DistantSpeaker,
+        StockSpeaker,
+        DespawnedSpeaker,
+        UnpoweredSpeaker,
+        StalePlayerStation,
+    }
+    use Scenario::*;
+
+    static SCENARIO: Mutex<Scenario> = Mutex::new(Off);
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    static FLUSHED: AtomicUsize = AtomicUsize::new(0);
     static SAMPLES: AtomicUsize = AtomicUsize::new(0);
     static GAIN: AtomicUsize = AtomicUsize::new(0);
     static PAUSED: AtomicUsize = AtomicUsize::new(0);
@@ -56,7 +81,7 @@ fn radio_smoke() {
         out: *mut u64,
         cap: usize,
     ) -> bool {
-        let state = STATION.load(SeqCst);
+        let state = *SCENARIO.lock().unwrap();
         let value = match id {
             1 if cap == 2 => {
                 unsafe {
@@ -64,24 +89,27 @@ fn radio_smoke() {
                 }
                 1
             }
-            2 if n == 2 && unsafe { *args.add(1) } == 42 => (!matches!(state, 2 | 9..)) as u64,
-            3 => (state != 3) as u64,
-            4 => matches!(state, 4 | 12) as u64,
+            2 if n == 2 && unsafe { *args.add(1) } == 42 => matches!(
+                state,
+                Off | Stock | NoReceiver | CarRetuning | OffWithIndex | Car | WrongKey | GamePaused
+            ) as u64,
+            3 => (state != NoReceiver) as u64,
+            4 => matches!(state, CarRetuning | PersonalRetuning) as u64,
             5 if n == 1 => {
-                if unsafe { *args } == 22 && state != 7 {
+                if unsafe { *args } == 22 && state != WrongKey {
                     0x4d4f4446
                 } else {
                     123
                 }
             }
             6 => match state {
-                0 => 255,
-                1 => 2,
+                Off => 255,
+                Stock => 2,
                 _ => 22,
             },
             11 => 22,
-            12 if n == 0 => (state == 8) as u64, // Paused with Custom Radio still powered.
-            7 => matches!(state, 1 | 10 | 12 | 17) as u64,
+            12 if n == 0 => (state == GamePaused) as u64, // Paused with Custom Radio still powered.
+            7 => matches!(state, Stock | Phone | PersonalRetuning | StalePlayerStation) as u64,
             8 => (1f32 / 60.).to_bits() as u64,
             9 if n == 3
                 && cap == 2
@@ -92,23 +120,46 @@ fn radio_smoke() {
                 }
                 8
             }
-            13 if n == 0 => if state == 17 { 123 } else { 0x4d4f4446 },
-            10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [1, 42, 0] =>
-                (state == 9) as u64,
-            10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [3, 99, 0] =>
-                matches!(state, 11 | 13..=15) as u64,
+            13 if n == 0 => {
+                if state == StalePlayerStation {
+                    123
+                } else {
+                    0x4d4f4446
+                }
+            }
+            10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [1, 42, 0] => {
+                (state == Headphones) as u64
+            }
+            10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [3, 99, 0] => {
+                matches!(
+                    state,
+                    Speaker | DistantSpeaker | StockSpeaker | DespawnedSpeaker
+                ) as u64
+            }
             14 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [1, 42] => 0x4d4f4446,
-            14 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [3, 99] =>
-                if state == 14 { 123 } else { 0x4d4f4446 },
-            15 | 16 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [3, 99] =>
-                (state != 15) as u64,
+            14 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [3, 99] => {
+                if state == StockSpeaker {
+                    123
+                } else {
+                    0x4d4f4446
+                }
+            }
+            15 | 16 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [3, 99] => {
+                (state != DespawnedSpeaker) as u64
+            }
             17 if n == 3 && cap == 2 => {
-                let x = if unsafe { *args } == 1 { 0f32 } else if state == 13 { 45.0 } else { 21.0 };
+                let x = if unsafe { *args } == 1 {
+                    0f32
+                } else if state == DistantSpeaker {
+                    45.0
+                } else {
+                    21.0
+                };
                 unsafe { *out.add(1) = 0 };
                 x.to_bits() as u64
             }
             10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [8, 77, 0] => {
-                (!matches!(state, 0 | 5)) as u64
+                (!matches!(state, Off | OffWithIndex)) as u64
             }
             _ => return false,
         };
@@ -120,7 +171,10 @@ fn radio_smoke() {
     static REBOUND: AtomicUsize = AtomicUsize::new(0);
     static SHORTCUTS: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn binding(
-        _: usize, id: u32, key: *mut actions::KeyChord, pad: *mut actions::PadChord,
+        _: usize,
+        id: u32,
+        key: *mut actions::KeyChord,
+        pad: *mut actions::PadChord,
     ) -> bool {
         let vk = match id {
             1 => input::VK_RIGHT,
@@ -144,11 +198,15 @@ fn radio_smoke() {
         let callback = d.callback.map(|f| (f, d.user));
         let ctrl = |vk| actions::KeyChord::new(vk, input::MOD_CTRL);
         match unsafe { d.id.text(64) } {
-            Some("next_track") if d.default_pad.buttons == 0 && d.default_key == ctrl(input::VK_RIGHT) => {
+            Some("next_track")
+                if d.default_pad.buttons == 0 && d.default_key == ctrl(input::VK_RIGHT) =>
+            {
                 *ACTION.lock().unwrap() = callback;
                 1
             }
-            Some("previous_track") if d.default_pad.buttons == 0 && d.default_key == ctrl(input::VK_LEFT) => {
+            Some("previous_track")
+                if d.default_pad.buttons == 0 && d.default_key == ctrl(input::VK_LEFT) =>
+            {
                 *PREVIOUS.lock().unwrap() = callback;
                 2
             }
@@ -190,7 +248,11 @@ fn radio_smoke() {
         60
     }
     unsafe extern "C" fn open(_: usize, rate: u32, channels: u16, gain: f32) -> u32 {
-        u32::from(rate == 48000 && channels == 2 && gain == 0.6)
+        let valid = rate == 48000 && channels == 2 && gain == 0.6;
+        if valid {
+            OPENED.fetch_add(1, SeqCst);
+        }
+        u32::from(valid)
     }
     unsafe extern "C" fn write(_: usize, _: u32, data: *const f32, n: usize) -> usize {
         let accepted = n.min(256);
@@ -213,6 +275,10 @@ fn radio_smoke() {
     }
     unsafe extern "C" fn pause(_: usize, _: u32, b: bool) -> bool {
         PAUSED.store(b as usize, SeqCst);
+        true
+    }
+    unsafe extern "C" fn flush(_: usize, _: u32) -> bool {
+        FLUSHED.fetch_add(1, SeqCst);
         true
     }
     unsafe extern "C" fn close(_: usize, _: u32) {
@@ -248,6 +314,7 @@ fn radio_smoke() {
     host.audio.stream_queued = queued;
     host.audio.stream_set_volume = gain;
     host.audio.stream_set_paused = pause;
+    host.audio.stream_flush = flush;
     host.audio.stream_close = close;
     host.toast = toast;
     let mut cb = ModCallbacks::default();
@@ -277,7 +344,7 @@ fn radio_smoke() {
     }
     assert!(unsafe { entry(&host, &mut cb) }, "{:?}", log.entries());
     let tick = |state, count| {
-        STATION.store(state, SeqCst);
+        *SCENARIO.lock().unwrap() = state;
         for i in 0..count {
             unsafe {
                 (cb.tick.unwrap())(cb.user, i, 0.02, true);
@@ -293,10 +360,13 @@ fn radio_smoke() {
         assert!(TITLES.lock().unwrap().is_empty());
         REBOUND.store(1, SeqCst);
         draw(&cb);
-        assert_eq!(TITLES.lock().unwrap().pop().as_deref(), Some("Custom Radio · Previous song — Ctrl+G"));
+        assert_eq!(
+            TITLES.lock().unwrap().pop().as_deref(),
+            Some("Custom Radio · Previous song — Ctrl+G")
+        );
         draw(&cb);
         assert!(TITLES.lock().unwrap().is_empty());
-        tick(0, 3);
+        tick(Off, 3);
         let table = snapshot();
         let gap = 0x40 + 22 * 8;
         assert_eq!(&table[0x40..gap], &original[0x40..gap]);
@@ -328,11 +398,11 @@ fn radio_smoke() {
             )
             .unwrap();
         }
-        tick(1, 115);
+        tick(Stock, 115);
         assert_eq!(SAMPLES.load(SeqCst), 0);
-        tick(5, 4); // Off, but retaining the custom index
+        tick(OffWithIndex, 4); // Off, but retaining the custom index
         assert_eq!(SAMPLES.load(SeqCst), 0);
-        tick(6, 10);
+        tick(Car, 10);
         assert!(SAMPLES.load(SeqCst) > 106_000);
         draw(&cb);
         let bar = BAR.lock().unwrap().clone();
@@ -351,13 +421,22 @@ fn radio_smoke() {
         assert!(TIME.lock().unwrap().is_none());
         assert!(BAR.lock().unwrap().is_empty());
         put(tile_x, &1030f32.to_le_bytes());
-        for state in [0, 1, 2, 3, 4, 5, 7, 8] {
+        for state in [
+            Off,
+            Stock,
+            OnFoot,
+            NoReceiver,
+            CarRetuning,
+            OffWithIndex,
+            WrongKey,
+            GamePaused,
+        ] {
             tick(state, 4);
             assert_eq!(PAUSED.load(SeqCst), 1);
             draw(&cb);
             assert!(TIME.lock().unwrap().is_none());
             assert!(BAR.lock().unwrap().is_empty());
-            tick(6, 4);
+            tick(Car, 4);
             assert_eq!(PAUSED.load(SeqCst), 0);
         }
         // The script passes the radio object's two-cell handle through RCX.
@@ -366,36 +445,49 @@ fn radio_smoke() {
         num(ctx + 16, 3);
         ptr(ctx + 32, 3);
         ptr(ctx + 40, 99);
-        let mut regs = Regs { rcx: ctx as u64, ..Default::default() };
+        let mut regs = Regs {
+            rcx: ctx as u64,
+            ..Default::default()
+        };
         unsafe { SPEAKER.lock().unwrap().unwrap()(0, &mut regs) };
         // Headphones, phone, and a nearby stereo all share playback and art.
-        for state in [9, 10, 11] {
-            tick(2, 4);
+        for state in [Headphones, Phone, Speaker] {
+            tick(OnFoot, 4);
             assert_eq!(PAUSED.load(SeqCst), 1);
             LOGO.store(0, SeqCst);
             draw(&cb);
             assert!(LOGO.load(SeqCst) > 30);
             tick(state, 5);
-            assert_eq!(PAUSED.load(SeqCst), 0, "source {state}");
+            assert_eq!(PAUSED.load(SeqCst), 0, "source {state:?}");
             draw(&cb);
             assert!(TIME.lock().unwrap().is_some());
         }
         assert_eq!(GAIN.load(SeqCst), 30); // half of the configured 60% at 21 m
-        tick(10, 4);
+        tick(Phone, 4);
         assert_eq!(GAIN.load(SeqCst), 60);
         // Retuning, out of range, stock station, despawn, power off, stale ped hash.
-        for state in [12, 13, 14, 15, 16, 17] {
-            tick(11, 4);
+        for state in [
+            PersonalRetuning,
+            DistantSpeaker,
+            StockSpeaker,
+            DespawnedSpeaker,
+            UnpoweredSpeaker,
+            StalePlayerStation,
+        ] {
+            tick(Speaker, 4);
             assert_eq!(PAUSED.load(SeqCst), 0);
             tick(state, 4);
-            assert_eq!(PAUSED.load(SeqCst), 1, "source {state}");
+            assert_eq!(PAUSED.load(SeqCst), 1, "source {state:?}");
         }
-        tick(9, 4);
+        tick(Headphones, 4);
         std::thread::sleep(Duration::from_millis(450));
         assert_eq!(PAUSED.load(SeqCst), 1);
-        tick(6, 4);
+        tick(Car, 4);
         let sample = |buttons| {
-            let mut pad = Pad { buttons, ..Pad::default() };
+            let mut pad = Pad {
+                buttons,
+                ..Pad::default()
+            };
             unsafe { cb.on_gamepad.unwrap()(cb.user, 0, true, &mut pad) }
         };
         let left = input::PAD_DPAD_LEFT;
@@ -408,14 +500,14 @@ fn radio_smoke() {
         for _ in 0..4 {
             assert_eq!(sample(left | input::PAD_X), input::PAD_X);
         }
-        tick(6, 4);
+        tick(Car, 4);
         assert!(TITLES.lock().unwrap().last().unwrap().ends_with("5 tone"));
         let before_next = TITLES.lock().unwrap().len();
         assert_eq!(sample(left), 0);
         assert_eq!(sample(left | input::PAD_B), input::PAD_B);
         assert_eq!(sample(0), 0);
         for _ in 0..24 {
-            tick(6, 1);
+            tick(Car, 1);
             draw(&cb);
         }
         assert!(ART.load(SeqCst) > 0, "{:?}", log.entries());
@@ -441,9 +533,9 @@ fn radio_smoke() {
         }
         assert!(SAMPLES.load(SeqCst) > 90000);
         std::fs::remove_dir_all("mods/Custom Radio Music/album").unwrap();
-        tick(6, 60);
+        tick(Car, 60);
         let after = SAMPLES.load(SeqCst);
-        tick(6, 6);
+        tick(Car, 6);
         LOGO.store(0, SeqCst);
         draw(&cb);
         assert!(LOGO.load(SeqCst) > 30);
@@ -454,8 +546,22 @@ fn radio_smoke() {
     }
     result.unwrap();
     assert_eq!(snapshot(), original);
+    assert_eq!(OPENED.load(SeqCst), CLOSED.load(SeqCst));
+    assert_eq!(FLUSHED.load(SeqCst), CLOSED.load(SeqCst));
+
+    // A changed hidden slot also invalidates the snapshot, even if ours is intact.
+    *SCENARIO.lock().unwrap() = Off;
+    assert!(unsafe { entry(&host, &mut cb) });
+    unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
+    let hidden = MANAGER + 0x40 + 120 * 8;
+    ptr(hidden, NEW + 0x200);
+    let modified = snapshot();
+    unsafe { cb.shutdown.unwrap()(cb.user) };
+    assert_eq!(snapshot(), modified);
+    put(MANAGER, &original);
+
     // Never restore our snapshot over another mod's later change.
-    STATION.store(0, SeqCst);
+    *SCENARIO.lock().unwrap() = Off;
     assert!(unsafe { entry(&host, &mut cb) });
     unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
     ptr(MANAGER + 0x40 + 22 * 8, NEW + 0x100);
@@ -470,4 +576,6 @@ fn radio_smoke() {
             .iter()
             .any(|(_, line)| line.contains("radio registry changed"))
     );
+    assert_eq!(LOCKED.load(SeqCst), 0);
+    assert_eq!(LOCK_ERRORS.load(SeqCst), 0);
 }

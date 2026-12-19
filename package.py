@@ -1,36 +1,57 @@
-"""Build the local preview. Only named package files and dependency notices enter the ZIP."""
-from pathlib import Path
+"""Build the installer with only the named package files and dependency notices."""
+
 import json
 import subprocess
 import zipfile
+from pathlib import Path
 
-root = Path(__file__).resolve().parent
-subprocess.run(["cargo", "build", "--release", "--locked"], cwd=root, check=True)
-meta = json.loads(subprocess.check_output(
-    ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=root))
-target = Path(meta["target_directory"])
-name = "custom-radio"
-archive = root.parent / "custom-radio-linux-x86_64.zip"
-staged = archive.with_suffix(".zip.tmp")
-with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
-    z.mkdir("Custom Radio Music/")
-    for path in [root / "mod.toml", root / "README.md", target / "release/libcustom_radio.so"]:
-        z.write(path, f"{name}/{path.name}")
+ROOT = Path(__file__).resolve().parent
+NAME = "custom-radio"
+ARCHIVE = ROOT.parent / "custom-radio-linux-x86_64.zip"
+
+
+def add_notices(bundle, packages):
+    licenses = f"{NAME}/licenses"
     notices = []
     seen = set()
-    for package in meta["packages"]:
+    for package in packages:
         dep = package["name"]
-        if dep == name:
+        if dep == NAME:
             continue
-        notices.append(f"{dep} {package['version']}  {package['license']}")
+        version = package["version"]
+        notices.append(f"{dep} {version}  {package['license']}")
         folder = Path(package["manifest_path"]).parent
-        directory = dep if dep not in seen else f"{dep}-{package['version']}"
+        directory = dep if dep not in seen else f"{dep}-{version}"
         seen.add(dep)
         for path in sorted(folder.iterdir()):
             if path.name.startswith(("LICENSE", "COPYRIGHT", "NOTICE")) and path.is_file():
-                z.write(path, f"{name}/licenses/{directory}/{path.name}")
-    z.write(root.parent / "PengVIn/LICENSE", f"{name}/licenses/pengvin-mod/GPL-3.0.txt")
-    z.write(root / "licenses/MPL-2.0.txt", f"{name}/licenses/symphonia/MPL-2.0.txt")
-    z.writestr(f"{name}/licenses/dependencies.txt", "\n".join(notices) + "\n")
-staged.replace(archive)
-print(archive)
+                bundle.write(path, f"{licenses}/{directory}/{path.name}")
+
+    bundle.write(ROOT.parent / "PengVIn/LICENSE", f"{licenses}/pengvin-mod/GPL-3.0.txt")
+    bundle.write(ROOT / "licenses/MPL-2.0.txt", f"{licenses}/symphonia/MPL-2.0.txt")
+    bundle.writestr(f"{licenses}/dependencies.txt", "\n".join(notices) + "\n")
+
+
+def build(archive):
+    subprocess.run(["cargo", "build", "--release", "--locked"], cwd=ROOT, check=True)
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=ROOT
+    )
+    meta = json.loads(metadata)
+    library = Path(meta["target_directory"]) / "release/libcustom_radio.so"
+
+    # Replace the previous installer only after the new ZIP closes successfully.
+    staged = archive.with_suffix(".zip.tmp")
+    with zipfile.ZipFile(
+        staged, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False
+    ) as bundle:
+        bundle.mkdir("Custom Radio Music/")
+        for path in [ROOT / "mod.toml", ROOT / "README.md", library]:
+            bundle.write(path, f"{NAME}/{path.name}")
+        add_notices(bundle, meta["packages"])
+    staged.replace(archive)
+
+
+if __name__ == "__main__":
+    build(ARCHIVE)
+    print(ARCHIVE)

@@ -1,7 +1,13 @@
 //! Read-only radio queries for title 1.0.2.1. Called only on the script thread.
-use pengvin_mod::hooks::Natives;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use pengvin_mod::hooks::Natives;
+
+use crate::station::{STATION_KEY, STOCK_UNLOCKED, speakers};
+
+type Entity = [u64; 2];
+const SPEAKER_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 struct SpeakerScan {
@@ -70,7 +76,6 @@ impl State {
     }
 
     pub fn selected(self) -> bool {
-        use crate::station::{STATION_KEY, STOCK_UNLOCKED};
         match self {
             Self::Car {
                 has_radio: true,
@@ -131,159 +136,127 @@ impl Receiver {
         self.read().unwrap_or_else(State::Failed)
     }
 
-    // Private helpers called only from read() on the script thread. Entity
-    // handles occupy two cells. The optional third boolean is always false.
-    fn powered(&self, [lo, hi]: [u64; 2]) -> Option<bool> {
+    // SAFETY: Only read() and its helpers invoke natives, after checking the
+    // script thread. These scalar queries take no arguments and return one cell.
+    fn scalar(&self, id: u64, name: &'static str) -> Result<u32, &'static str> {
+        unsafe { self.api.call::<1>(id, &[]) }
+            .map(|[v]| v as u32)
+            .ok_or(name)
+    }
+
+    // Entity handles occupy two cells. Pass false for optional third arguments.
+    fn powered(&self, [lo, hi]: Entity) -> Option<bool> {
         unsafe { self.api.call::<1>(self.entity_power, &[lo, hi, 0]) }.map(|[v]| v as u8 != 0)
     }
 
-    fn station_of(&self, entity: [u64; 2]) -> Option<u32> {
+    fn station_of(&self, entity: Entity) -> Option<u32> {
         unsafe { self.api.call::<1>(self.entity_station, &entity) }.map(|[v]| v as u32)
     }
 
-    fn position(&self, [lo, hi]: [u64; 2]) -> Option<[f32; 3]> {
+    fn position(&self, [lo, hi]: Entity) -> Option<[f32; 3]> {
         let [xy, z] = unsafe { self.api.call::<2>(self.coords, &[lo, hi, 0]) }?;
         Some([xy as u32, (xy >> 32) as u32, z as u32].map(f32::from_bits))
     }
 
-    fn speaker_level(&self, ped: [u64; 2]) -> Option<u8> {
+    fn speaker_level(&self, ped: Entity) -> Option<u8> {
         // Keep entity calls bounded even at high frame rates. Never cache the
         // player's own receiver, pause state, or vehicle power.
         let mut scan = self.speakers.lock().ok()?;
         if scan
             .checked
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(50))
+            .is_some_and(|at| at.elapsed() < SPEAKER_INTERVAL)
         {
             return scan.level;
         }
-        let mut listener = None;
         scan.checked = Some(Instant::now());
-        scan.level = crate::station::speakers::handles()
+        let listener = std::cell::LazyCell::new(|| self.position(ped));
+        scan.level = speakers::handles()
             .into_iter()
+            .filter(|&entity| self.is_custom_speaker(entity))
             .filter_map(|entity| {
-                let yes =
-                    |id| unsafe { self.api.call::<1>(id, &entity) }.is_some_and(|[v]| v as u8 != 0);
-                if !yes(self.exists)
-                    || !yes(self.object)
-                    || !self.powered(entity)?
-                    || self.station_of(entity)? != crate::station::STATION_KEY
-                {
-                    return None;
-                }
-                let me = *listener
-                    .get_or_insert_with(|| self.position(ped))
-                    .as_ref()?;
-                let pos = self.position(entity)?;
-                let distance = (pos[0] - me[0]).hypot(pos[1] - me[1]).hypot(pos[2] - me[2]);
-                speaker_gain(distance)
+                let [x, y, z] = (*listener)?;
+                let [sx, sy, sz] = self.position(entity)?;
+                speaker_gain((sx - x).hypot(sy - y).hypot(sz - z))
             })
             .max();
         scan.level
+    }
+
+    fn is_custom_speaker(&self, entity: Entity) -> bool {
+        // Both object predicates accept the two handle cells and return a boolean.
+        let check = |id| unsafe { self.api.call::<1>(id, &entity) }.is_some_and(|[v]| v as u8 != 0);
+        check(self.exists)
+            && check(self.object)
+            && self.powered(entity) == Some(true)
+            && self.station_of(entity) == Some(STATION_KEY)
     }
 
     fn read(&self) -> Result<State, &'static str> {
         if !self.api.on_script_thread() {
             return Err("script thread");
         }
-        // SAFETY: PengVIn has verified these handlers. Pass both cells of the ped
-        // and vehicle handles plus explicit false for each third boolean argument.
-        unsafe {
-            let scalar = |id, name| self.api.call::<1>(id, &[]).map(|[v]| v as u32).ok_or(name);
-            // Pause menus can keep rendering with a positive frame time.
-            if scalar(self.paused, "pause state")? as u8 != 0 {
-                return Ok(State::Paused);
-            }
-            let dt = f32::from_bits(scalar(self.frame_time, "frame time")?);
-            if !dt.is_finite() || dt <= 0.0 {
-                return Ok(State::Paused);
-            }
-            let ped = self.api.call::<2>(self.player, &[]).ok_or("player")?;
-            if ped == [0; 2] {
-                return Ok(State::WaitingForPlayer);
-            }
-            let seated = self.api.call::<1>(self.seated, &ped).ok_or("seated")?[0] as u8 != 0;
+        // Pause menus can keep rendering with a positive frame time.
+        if self.scalar(self.paused, "pause state")? as u8 != 0 {
+            return Ok(State::Paused);
+        }
+        let dt = f32::from_bits(self.scalar(self.frame_time, "frame time")?);
+        if !dt.is_finite() || dt <= 0.0 {
+            return Ok(State::Paused);
+        }
+        // SAFETY: PLAYER_PED_ID returns a two-cell handle, which the seated query takes intact.
+        let ped = unsafe { self.api.call::<2>(self.player, &[]) }.ok_or("player")?;
+        if ped == [0; 2] {
+            return Ok(State::WaitingForPlayer);
+        }
+        let [seated] = unsafe { self.api.call::<1>(self.seated, &ped) }.ok_or("seated")?;
+        if seated as u8 != 0 && self.scalar(self.radio, "vehicle radio")? as u8 != 0 {
+            self.vehicle_state(ped)
+        } else {
             // A bicycle has no receiver of its own.
-            if !seated || scalar(self.radio, "vehicle radio")? as u8 == 0 {
-                let retuning = scalar(self.retuning, "retuning")? as u8 != 0;
-                let personal = State::Personal {
-                    retuning,
-                    local_on: scalar(self.local_power, "local power")? as u8 != 0,
-                    player_station: scalar(self.player_station, "player station")?,
-                    ped_on: self.powered(ped).ok_or("headphone power")?,
-                    ped_station: self.station_of(ped).ok_or("headphone station")?,
-                };
-                if !retuning
-                    && !personal.selected()
-                    && let Some(level) = self.speaker_level(ped)
-                {
-                    return Ok(State::Speaker(level));
-                }
-                return Ok(personal);
-            }
-            let [lo, hi] = self
-                .api
-                .call::<2>(self.vehicle, &[ped[0], ped[1], 0])
-                .ok_or("vehicle")?;
-            if [lo, hi] == [0; 2] {
-                return Err("empty seated vehicle");
-            }
-            let car_on = self.powered([lo, hi]).ok_or("car power")?;
-            let index = scalar(self.index, "index")?;
-            // Off can retain the custom station's index. Never use the name alone.
-            let station = if index <= crate::station::STOCK_UNLOCKED as u32 {
-                self.api
-                    .call::<1>(self.station, &[index as u64])
-                    .ok_or("station name")?[0] as u32
-            } else {
-                0
-            };
-            Ok(State::Car {
-                has_radio: true,
-                retuning: scalar(self.retuning, "retuning")? as u8 != 0,
-                station,
-                index,
-                local_on: scalar(self.local_power, "local power")? as u8 != 0,
-                car_on,
-            })
+            self.personal_or_speaker(ped)
         }
     }
-}
 
-#[test]
-fn only_a_powered_custom_receiver_can_play() {
-    let selected = |station, index, car_on| {
-        State::Car {
+    fn personal_or_speaker(&self, ped: Entity) -> Result<State, &'static str> {
+        let retuning = self.scalar(self.retuning, "retuning")? as u8 != 0;
+        let personal = State::Personal {
+            retuning,
+            local_on: self.scalar(self.local_power, "local power")? as u8 != 0,
+            player_station: self.scalar(self.player_station, "player station")?,
+            ped_on: self.powered(ped).ok_or("headphone power")?,
+            ped_station: self.station_of(ped).ok_or("headphone station")?,
+        };
+        if retuning || personal.selected() {
+            return Ok(personal);
+        }
+        Ok(self.speaker_level(ped).map_or(personal, State::Speaker))
+    }
+
+    fn vehicle_state(&self, [lo, hi]: Entity) -> Result<State, &'static str> {
+        // SAFETY: Pass the ped and false, and reserve both vehicle result cells.
+        let vehicle = unsafe { self.api.call::<2>(self.vehicle, &[lo, hi, 0]) }.ok_or("vehicle")?;
+        if vehicle == [0; 2] {
+            return Err("empty seated vehicle");
+        }
+        let car_on = self.powered(vehicle).ok_or("car power")?;
+        let index = self.scalar(self.index, "index")?;
+        // Off can retain the custom station's index. Always check vehicle power too.
+        let station = if index <= STOCK_UNLOCKED as u32 {
+            // SAFETY: The station query takes one valid index and returns a key.
+            unsafe { self.api.call::<1>(self.station, &[u64::from(index)]) }
+                .ok_or("station name")?[0] as u32
+        } else {
+            0
+        };
+        Ok(State::Car {
+            has_radio: true,
+            retuning: self.scalar(self.retuning, "retuning")? as u8 != 0,
             station,
             index,
+            local_on: self.scalar(self.local_power, "local power")? as u8 != 0,
             car_on,
-            retuning: false,
-            has_radio: true,
-            local_on: false,
-        }
-        .selected()
-    };
-    let key = crate::station::STATION_KEY;
-    assert!(selected(key, 22, true));
-    assert!(!selected(key, 22, false));
-    assert!(!selected(123, 22, true));
-    assert!(!selected(key, 10, true));
-    assert!(!selected(0x077e9145, 255, false));
-}
-
-#[test]
-fn observed_car_retains_station_and_local_flag_through_power_cycle() {
-    let states = [false, true, false].map(|car_on| {
-        State::Car {
-            has_radio: true,
-            retuning: false,
-            station: 4_013_016_036,
-            index: 10,
-            local_on: false,
-            car_on,
-        }
-        .selected()
-    });
-    assert_eq!(states, [false, false, false]);
+        })
+    }
 }
 
 fn speaker_gain(distance: f32) -> Option<u8> {
@@ -293,10 +266,69 @@ fn speaker_gain(distance: f32) -> Option<u8> {
     Some(((40.0 - distance) * 100.0 / 38.0).round().clamp(1.0, 100.0) as u8)
 }
 
-#[test]
-fn speakers_fade_to_silence() {
-    assert_eq!(speaker_gain(0.0), Some(100));
-    assert_eq!(speaker_gain(21.0), Some(50));
-    assert_eq!(speaker_gain(40.0), None);
-    assert_eq!(speaker_gain(f32::NAN), None);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_power_must_match_its_own_station_and_retuning_mutes_both() {
+        let selected = |local_on, ped_on, retuning| {
+            State::Personal {
+                local_on,
+                player_station: STATION_KEY,
+                ped_on,
+                ped_station: 123,
+                retuning,
+            }
+            .selected()
+        };
+        assert!(selected(true, false, false));
+        assert!(!selected(false, true, false));
+        assert!(!selected(true, true, true));
+    }
+
+    #[test]
+    fn only_a_powered_custom_receiver_can_play() {
+        let selected = |station, index, car_on| {
+            State::Car {
+                station,
+                index,
+                car_on,
+                retuning: false,
+                has_radio: true,
+                local_on: false,
+            }
+            .selected()
+        };
+        let key = STATION_KEY;
+        assert!(selected(key, 22, true));
+        assert!(!selected(key, 22, false));
+        assert!(!selected(123, 22, true));
+        assert!(!selected(key, 10, true));
+        assert!(!selected(0x077e9145, 255, false));
+    }
+
+    #[test]
+    fn observed_car_retains_station_and_local_flag_through_power_cycle() {
+        let states = [false, true, false].map(|car_on| {
+            State::Car {
+                has_radio: true,
+                retuning: false,
+                station: 4_013_016_036,
+                index: 10,
+                local_on: false,
+                car_on,
+            }
+            .selected()
+        });
+        assert_eq!(states, [false, false, false]);
+    }
+
+    #[test]
+    fn speakers_fade_to_silence() {
+        assert_eq!(speaker_gain(0.0), Some(100));
+        assert_eq!(speaker_gain(21.0), Some(50));
+        assert_eq!(speaker_gain(40.0), None);
+        assert_eq!(speaker_gain(f32::NAN), None);
+    }
 }
