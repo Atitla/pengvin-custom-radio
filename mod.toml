@@ -1,5 +1,5 @@
 name = "Custom Radio"
-version = "0.2.2-preview.1"
+version = "0.2.2"
 description = "Play local music on vehicle radios, headphones, phone radio and interactive stereos."
 library = "libcustom_radio.so"
 enabled = false
