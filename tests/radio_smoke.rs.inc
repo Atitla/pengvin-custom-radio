@@ -33,11 +33,12 @@ fn radio_smoke() {
             "PED::GET_VEHICLE_PED_IS_USING" => 9,
             "AUDIO::_GET_ENTITY_RADIO_IS_ON" => 10,
             "AUDIO::GET_NUM_UNLOCKED_RADIO_STATIONS" => 11,
+            "MISC::_GET_PAUSE_STATE_FLAGS" => 12,
             _ => 0,
         }
     }
     extern "C" fn exists(id: u64) -> bool {
-        (1..=11).contains(&id)
+        (1..=12).contains(&id)
     }
     extern "C" fn script() -> bool {
         true
@@ -73,6 +74,7 @@ fn radio_smoke() {
                 _ => 22,
             },
             11 => 22,
+            12 if n == 0 => (state == 8) as u64, // Paused with Custom Radio still powered.
             7 => (state == 1) as u64,
             8 => (1f32 / 60.).to_bits() as u64,
             9 if n == 3
@@ -287,7 +289,7 @@ fn radio_smoke() {
         assert!(TIME.lock().unwrap().is_none());
         assert!(BAR.lock().unwrap().is_empty());
         put(tile_x, &1030f32.to_le_bytes());
-        for state in [0, 1, 2, 3, 4, 5, 7] {
+        for state in [0, 1, 2, 3, 4, 5, 7, 8] {
             tick(state, 4);
             assert_eq!(PAUSED.load(SeqCst), 1);
             draw(&cb);

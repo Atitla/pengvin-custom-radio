@@ -13,6 +13,7 @@ Use only one mod that adds a radio station at a time. PengVIn’s Spotify Radio 
 
 ## Controls and artwork
 
+- Pausing the game also pauses the current track, including on the map and in settings. Unpause to pick up where you left off.
 - Select **Off**, tune an original station or leave the vehicle to pause local music. Return to Custom Radio to resume. The old Ctrl + F8 override has been removed.
 - While Custom Radio is playing, open the radio wheel to see a progress bar below the station selector. The time on the right shows elapsed time and total duration. If the file has no duration, the total reads `--:--`.
 - On Xbox, hold **D-pad Left** and press **X** for the previous song or **B** for the next. **Ctrl + Right** also skips forward. Keep Left held for repeated taps. Under **Pause → Settings → PengVIn → Mods**, turn off **D-pad Left shortcuts** to use custom bindings only. You can also adjust the volume there. Turning off **Play local music** mutes the station. To remove the station, disable the package in the launcher before starting the game.

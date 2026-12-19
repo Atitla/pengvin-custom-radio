@@ -12,6 +12,7 @@ pub struct Vehicle {
     index: u64,
     local_power: u64,
     car_power: u64,
+    paused: u64,
     frame_time: u64,
 }
 
@@ -57,6 +58,7 @@ impl Vehicle {
             index: find("AUDIO::GET_PLAYER_RADIO_STATION_INDEX")?,
             local_power: find("AUDIO::_GET_LOCAL_PLAYER_RADIO_IS_ON")?,
             car_power: find("AUDIO::_GET_ENTITY_RADIO_IS_ON")?,
+            paused: find("MISC::_GET_PAUSE_STATE_FLAGS")?,
             frame_time: find("MISC::GET_FRAME_TIME")?,
         })
     }
@@ -73,6 +75,10 @@ impl Vehicle {
         // and vehicle handles plus explicit false for each third boolean argument.
         unsafe {
             let scalar = |id, name| self.api.call::<1>(id, &[]).map(|[v]| v as u32).ok_or(name);
+            // Pause menus can keep rendering with a positive frame time.
+            if scalar(self.paused, "pause state")? as u8 != 0 {
+                return Ok(State::Paused);
+            }
             let dt = f32::from_bits(scalar(self.frame_time, "frame time")?);
             if !dt.is_finite() || dt <= 0.0 {
                 return Ok(State::Paused);
