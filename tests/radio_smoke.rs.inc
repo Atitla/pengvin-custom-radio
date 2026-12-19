@@ -12,6 +12,7 @@ fn radio_smoke() {
     }
     static STATION: AtomicUsize = AtomicUsize::new(0);
     static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+    static GAIN: AtomicUsize = AtomicUsize::new(0);
     static PAUSED: AtomicUsize = AtomicUsize::new(0);
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
     static TITLES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -34,11 +35,16 @@ fn radio_smoke() {
             "AUDIO::_GET_ENTITY_RADIO_IS_ON" => 10,
             "AUDIO::GET_NUM_UNLOCKED_RADIO_STATIONS" => 11,
             "MISC::_GET_PAUSE_STATE_FLAGS" => 12,
+            "AUDIO::_GET_PLAYER_RADIO_STATION_HASH" => 13,
+            "AUDIO::_GET_ENTITY_RADIO_STATION" => 14,
+            "ENTITY::DOES_ENTITY_EXIST" => 15,
+            "ENTITY::IS_ENTITY_AN_OBJECT" => 16,
+            "ENTITY::GET_ENTITY_COORDS" => 17,
             _ => 0,
         }
     }
     extern "C" fn exists(id: u64) -> bool {
-        (1..=12).contains(&id)
+        (1..=17).contains(&id)
     }
     extern "C" fn script() -> bool {
         true
@@ -58,9 +64,9 @@ fn radio_smoke() {
                 }
                 1
             }
-            2 if n == 2 && unsafe { *args.add(1) } == 42 => (state != 2) as u64,
+            2 if n == 2 && unsafe { *args.add(1) } == 42 => (!matches!(state, 2 | 9..)) as u64,
             3 => (state != 3) as u64,
-            4 => (state == 4) as u64,
+            4 => matches!(state, 4 | 12) as u64,
             5 if n == 1 => {
                 if unsafe { *args } == 22 && state != 7 {
                     0x4d4f4446
@@ -75,7 +81,7 @@ fn radio_smoke() {
             },
             11 => 22,
             12 if n == 0 => (state == 8) as u64, // Paused with Custom Radio still powered.
-            7 => (state == 1) as u64,
+            7 => matches!(state, 1 | 10 | 12 | 17) as u64,
             8 => (1f32 / 60.).to_bits() as u64,
             9 if n == 3
                 && cap == 2
@@ -85,6 +91,21 @@ fn radio_smoke() {
                     *out.add(1) = 77;
                 }
                 8
+            }
+            13 if n == 0 => if state == 17 { 123 } else { 0x4d4f4446 },
+            10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [1, 42, 0] =>
+                (state == 9) as u64,
+            10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [3, 99, 0] =>
+                matches!(state, 11 | 13..=15) as u64,
+            14 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [1, 42] => 0x4d4f4446,
+            14 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [3, 99] =>
+                if state == 14 { 123 } else { 0x4d4f4446 },
+            15 | 16 if n == 2 && unsafe { std::slice::from_raw_parts(args, 2) } == [3, 99] =>
+                (state != 15) as u64,
+            17 if n == 3 && cap == 2 => {
+                let x = if unsafe { *args } == 1 { 0f32 } else if state == 13 { 45.0 } else { 21.0 };
+                unsafe { *out.add(1) = 0 };
+                x.to_bits() as u64
             }
             10 if n == 3 && unsafe { std::slice::from_raw_parts(args, 3) } == [8, 77, 0] => {
                 (!matches!(state, 0 | 5)) as u64
@@ -187,6 +208,9 @@ fn radio_smoke() {
             0
         }
     }
+    unsafe extern "C" fn gain(_: usize, _: u32, value: f32) {
+        GAIN.store((100.0 * value).round() as usize, SeqCst);
+    }
     unsafe extern "C" fn pause(_: usize, _: u32, b: bool) -> bool {
         PAUSED.store(b as usize, SeqCst);
         true
@@ -222,6 +246,7 @@ fn radio_smoke() {
     host.audio.stream_open = open;
     host.audio.stream_write = write;
     host.audio.stream_queued = queued;
+    host.audio.stream_set_volume = gain;
     host.audio.stream_set_paused = pause;
     host.audio.stream_close = close;
     host.toast = toast;
@@ -335,6 +360,37 @@ fn radio_smoke() {
             tick(6, 4);
             assert_eq!(PAUSED.load(SeqCst), 0);
         }
+        // The script passes the radio object's two-cell handle through RCX.
+        let ctx = BASE + 0x5000;
+        ptr(ctx, ctx + 32);
+        num(ctx + 16, 3);
+        ptr(ctx + 32, 3);
+        ptr(ctx + 40, 99);
+        let mut regs = Regs { rcx: ctx as u64, ..Default::default() };
+        unsafe { SPEAKER.lock().unwrap().unwrap()(0, &mut regs) };
+        // Headphones, phone, and a nearby stereo all share playback and art.
+        for state in [9, 10, 11] {
+            tick(2, 4);
+            assert_eq!(PAUSED.load(SeqCst), 1);
+            LOGO.store(0, SeqCst);
+            draw(&cb);
+            assert!(LOGO.load(SeqCst) > 30);
+            tick(state, 5);
+            assert_eq!(PAUSED.load(SeqCst), 0, "source {state}");
+            draw(&cb);
+            assert!(TIME.lock().unwrap().is_some());
+        }
+        assert_eq!(GAIN.load(SeqCst), 30); // half of the configured 60% at 21 m
+        tick(10, 4);
+        assert_eq!(GAIN.load(SeqCst), 60);
+        // Retuning, out of range, stock station, despawn, power off, stale ped hash.
+        for state in [12, 13, 14, 15, 16, 17] {
+            tick(11, 4);
+            assert_eq!(PAUSED.load(SeqCst), 0);
+            tick(state, 4);
+            assert_eq!(PAUSED.load(SeqCst), 1, "source {state}");
+        }
+        tick(9, 4);
         std::thread::sleep(Duration::from_millis(450));
         assert_eq!(PAUSED.load(SeqCst), 1);
         tick(6, 4);

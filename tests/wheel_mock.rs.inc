@@ -10,6 +10,7 @@ static FAIL: AtomicUsize = AtomicUsize::new(0);
 static POS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 static LOGO: AtomicUsize = AtomicUsize::new(0);
 static ART: AtomicUsize = AtomicUsize::new(0);
+static SPEAKER: Mutex<Option<HookCallback>> = Mutex::new(None);
 static LABELS: Mutex<Option<(HookCallback, HookCallback)>> = Mutex::new(None);
 static LAYOUT: Mutex<Option<(HookCallback, HookCallback)>> = Mutex::new(None);
 fn put(addr: usize, data: &[u8]) {
@@ -96,6 +97,7 @@ unsafe extern "C" fn stage(
         return false;
     }
     match (addr - BASE, len, before, after) {
+        (0x4bf73e0, 5, Some(b), None) => *SPEAKER.lock().unwrap() = Some(b),
         (0x4ffe10, 5, Some(b), Some(a)) => *LABELS.lock().unwrap() = Some((b, a)),
         (0x530d5e0, 7, Some(b), Some(a)) => *LAYOUT.lock().unwrap() = Some((b, a)),
         _ => return false,
@@ -105,6 +107,7 @@ unsafe extern "C" fn stage(
 fn setup() {
     IMAGE.lock().unwrap().resize(0xb06d000, 0);
     include!("checks.rs");
+    put(BASE + 0x4bf73e0, &[0x56,0x48,0x83,0xec,0x40,0x83,0x79,0x10,0]);
     ptr(BASE + 0xab5cdf8, MANAGER);
     num(MANAGER + 0x840, 141);
     num(MANAGER + 0x964, 22);

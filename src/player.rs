@@ -1,6 +1,6 @@
 //! Own the queue, decoder and PengVIn stream on one worker.
 use crate::station::wheel;
-use crate::{decode::Song, library::Library, mix::RATE, vehicle::State};
+use crate::{decode::Song, library::Library, mix::RATE, receiver::State};
 use pengvin_mod::{Host, LogLevel};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::PathBuf;
@@ -114,7 +114,12 @@ impl Player {
                 state,
                 volume,
             } => {
-                if self.previous != Some(state) {
+                if self.previous != Some(state)
+                    && !matches!(
+                        (self.previous, state),
+                        (Some(State::Speaker(_)), State::Speaker(_))
+                    )
+                {
                     out.log(
                         LogLevel::Info,
                         &format!("Radio state {state:?}, volume {volume}%"),
@@ -122,7 +127,7 @@ impl Player {
                     self.previous = Some(state);
                 }
                 self.last_selected = state.selected().then_some(time);
-                let gain = volume.clamp(0, 100) as f32 / 100.0;
+                let gain = volume.clamp(0, 100) as f32 / 100.0 * state.gain();
                 if self.gain != gain && self.song.is_some() {
                     out.volume(gain);
                 }

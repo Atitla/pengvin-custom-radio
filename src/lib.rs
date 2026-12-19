@@ -1,11 +1,11 @@
-//! Local music for the PengVIn vehicle radio.
+//! Local music for the PengVIn radio.
 mod artwork;
 mod decode;
 mod library;
 mod mix;
 mod player;
+mod receiver;
 mod station;
-mod vehicle;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, mpsc};
@@ -17,7 +17,7 @@ use pengvin_mod::config::ConfigId;
 use pengvin_mod::input::{MOD_CTRL, PAD_B, PAD_DPAD_LEFT, PAD_X, Pad, VK_LEFT, VK_RIGHT};
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 use player::{Event, PengvinOutput};
-use vehicle::Vehicle;
+use receiver::Receiver;
 
 struct Settings {
     enabled: ConfigId,
@@ -90,7 +90,7 @@ impl Buttons {
 struct Radio {
     host: Host,
     station: station::Station,
-    vehicle: Vehicle,
+    receiver: Receiver,
     settings: OnceLock<Settings>,
     controls: Mutex<Controls>,
     events: mpsc::Sender<Event>,
@@ -132,7 +132,7 @@ impl NativeMod for Radio {
         if host.title_timestamp() != 1794606036 || host.title_image_size() != 0x0b06d000 {
             return Err("Custom Radio requires title build 1.0.2.1".into());
         }
-        let vehicle = Vehicle::resolve(host.natives())?;
+        let receiver = Receiver::resolve(host.natives())?;
         let root = music_folder(Path::new(host.mod_dir()))?;
         host.log(
             LogLevel::Info,
@@ -147,7 +147,7 @@ impl NativeMod for Radio {
         let mut radio = Self {
             host,
             station: station::Station::new(host)?,
-            vehicle,
+            receiver,
             settings: OnceLock::new(),
             controls: Mutex::default(),
             events,
@@ -193,7 +193,7 @@ impl NativeMod for Radio {
             .register_bool(
                 "enabled",
                 "Play local music",
-                "Play when tuned to Custom Radio in a vehicle.",
+                "Play when tuned to Custom Radio.",
                 true,
                 None,
                 0,
@@ -279,16 +279,14 @@ impl NativeMod for Radio {
         let config = self.host.config();
         let active = ready && self.station.active();
         let state = if !config.get_bool(settings.enabled) {
-            vehicle::State::Disabled
+            receiver::State::Disabled
         } else if !active {
-            vehicle::State::WaitingForPlayer
+            receiver::State::WaitingForPlayer
         } else {
-            self.vehicle.sample()
+            self.receiver.sample()
         };
         station::wheel::report(self.host);
-        station::wheel::set_open(
-            active && matches!(state, vehicle::State::Car { .. }) && self.station.wheel_open(),
-        );
+        station::wheel::set_open(active && state.can_show_wheel() && self.station.wheel_open());
         let time = Instant::now();
         self.controls.lock().unwrap().active =
             (state.selected() && config.get_bool(settings.shortcuts)).then_some(time);
