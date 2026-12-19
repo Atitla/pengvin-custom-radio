@@ -1,4 +1,5 @@
 //! Own the queue, decoder and PengVIn stream on one worker.
+use crate::station::wheel;
 use crate::{decode::Song, library::Library, mix::RATE, vehicle::State};
 use pengvin_mod::{Host, LogLevel};
 use std::ops::Bound::{Excluded, Unbounded};
@@ -84,6 +85,7 @@ struct Player {
 impl Player {
     fn finish(&mut self, out: &mut PengvinOutput) {
         if self.song.take().is_some() {
+            wheel::set_progress(None);
             out.close();
         }
     }
@@ -213,6 +215,9 @@ impl Player {
             );
             if self.song.is_some() {
                 out.pause(!play);
+                if !play {
+                    wheel::set_progress(None);
+                }
             }
             if play && self.files.is_empty() {
                 out.announce("Music folder is empty");
@@ -226,8 +231,11 @@ impl Player {
         }
         let Some(song) = &mut self.song else { return };
         // queued() counts frames. write() returns individual interleaved samples.
-        for _ in 0..32 {
+        for i in 0..32 {
             let queued = out.queued();
+            if i == 0 {
+                wheel::set_progress(Some(song.progress(queued)));
+            }
             if queued >= RATE as usize / 12 {
                 break;
             }

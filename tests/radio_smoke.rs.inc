@@ -145,7 +145,7 @@ fn radio_smoke() {
     }
     unsafe extern "C" fn queued(_: usize, _: u32) -> usize {
         // Hold the first song in the queue until the next-song command.
-        if CLOSED.load(SeqCst) == 0 && SAMPLES.load(SeqCst) > 4000 {
+        if CLOSED.load(SeqCst) == 0 && SAMPLES.load(SeqCst) > 106_000 {
             5000
         } else {
             0
@@ -261,10 +261,29 @@ fn radio_smoke() {
         tick(5, 4); // Off, but retaining the custom index
         assert_eq!(SAMPLES.load(SeqCst), 0);
         tick(6, 10);
-        assert!(SAMPLES.load(SeqCst) > 4000);
+        assert!(SAMPLES.load(SeqCst) > 106_000);
+        draw(&cb);
+        let bar = BAR.lock().unwrap().clone();
+        assert_eq!(bar.len(), 3);
+        assert!((bar[0].0 + bar[0].2 / 2. - 960.).abs() < 0.1);
+        // 106k accepted stereo samples minus 5k queued frames is half the WAV.
+        assert!((bar[2].2 / bar[1].2 - 0.5).abs() < 0.005);
+        let (label, x, align) = TIME.lock().unwrap().clone().unwrap();
+        assert_eq!(label, "0:01 / 0:02");
+        assert!(x > bar[1].0 + bar[1].2 && align == 2);
+        // Scroll the custom tile one cell away while audio is still playing.
+        let tile_x = CONTEXT + 0x3000 + 6 * 0x400 + 0x120;
+        put(tile_x, &906f32.to_le_bytes());
+        draw(&cb);
+        assert!(TIME.lock().unwrap().is_none());
+        assert!(BAR.lock().unwrap().is_empty());
+        put(tile_x, &1030f32.to_le_bytes());
         for state in [0, 1, 2, 3, 4, 5, 7] {
             tick(state, 4);
             assert_eq!(PAUSED.load(SeqCst), 1);
+            draw(&cb);
+            assert!(TIME.lock().unwrap().is_none());
+            assert!(BAR.lock().unwrap().is_empty());
             tick(6, 4);
             assert_eq!(PAUSED.load(SeqCst), 0);
         }

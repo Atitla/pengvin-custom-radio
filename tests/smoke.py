@@ -26,8 +26,9 @@ with tempfile.TemporaryDirectory(prefix="radio-smoke-") as temp:
                     "color=red:size=150x100", "-frames:v", "1", str(tmp / "cover.png")], check=True)
     for ext in ["wav", "flac", "mp3", "ogg", "m4a", "aac"]:
         rate = 96000 if ext == "flac" else 44100
+        duration = 2 if ext == "wav" else 0.25
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-                        f"sine=frequency=440:sample_rate={rate}:duration=0.25",
+                        f"sine=frequency=440:sample_rate={rate}:duration={duration}",
                         *(["-i", str(tmp / "cover.png"), "-map", "0:a", "-map", "1:v",
                            "-c:v", "copy", "-disposition:v", "attached_pic"] if ext == "flac" else []),
                         "-ac", "1" if ext == "flac" else "2", str(tmp / f"tone.{ext}")], check=True)

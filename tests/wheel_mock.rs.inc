@@ -197,11 +197,26 @@ fn check_label() {
         b"Custom Radio"
     );
 }
+static BAR: Mutex<Vec<(f32, f32, f32)>> = Mutex::new(Vec::new());
+static TIME: Mutex<Option<(String, f32, i32)>> = Mutex::new(None);
+unsafe extern "C" fn measure_time(_: usize, _: Utf8, _: f32, w: *mut f32, h: *mut f32) {
+    unsafe {
+        *w = 96.;
+        *h = 16.;
+    }
+}
+unsafe extern "C" fn draw_time(
+    _: usize, x: f32, _: f32, label: Utf8, _: f32,
+    _: f32, _: f32, _: f32, _: f32, align: i32,
+) {
+    let text = unsafe { label.text(128) }.unwrap_or_default();
+    *TIME.lock().unwrap() = Some((text.to_owned(), x, align));
+}
 unsafe extern "C" fn rect(
     _: usize,
     x: f32,
-    _: f32,
-    _: f32,
+    y: f32,
+    w: f32,
     _: f32,
     _: f32,
     _: f32,
@@ -209,6 +224,10 @@ unsafe extern "C" fn rect(
     _: f32,
     _: f32,
 ) {
+    if y > 148. {
+        BAR.lock().unwrap().push((x, y, w));
+        return;
+    }
     if LOGO.fetch_add(1, SeqCst) == 0 {
         POS.lock().unwrap().push(x);
     }
@@ -254,6 +273,10 @@ unsafe extern "C" fn art(
 }
 fn draw(cb: &ModCallbacks) {
     let mut o = dummy_overlay();
+    BAR.lock().unwrap().clear();
+    *TIME.lock().unwrap() = None;
+    o.text = draw_time;
+    o.measure = measure_time;
     o.rect = rect;
     o.image_load_memory = upload;
     o.image_draw_memory = art;
