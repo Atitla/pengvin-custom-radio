@@ -12,9 +12,9 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use pengvin_mod::actions::{ActionId, KeyChord};
+use pengvin_mod::actions::{ActionId, KeyChord, PadChord};
 use pengvin_mod::config::ConfigId;
-use pengvin_mod::input::{MOD_CTRL, PAD_B, PAD_DPAD_LEFT, PAD_X, Pad, VK_RIGHT};
+use pengvin_mod::input::{MOD_CTRL, PAD_B, PAD_DPAD_LEFT, PAD_X, Pad, VK_LEFT, VK_RIGHT};
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 use player::{Event, PengvinOutput};
 use vehicle::Vehicle;
@@ -23,6 +23,38 @@ struct Settings {
     enabled: ConfigId,
     volume: ConfigId,
     shortcuts: ConfigId,
+    hotkeys: Mutex<[Hotkey; 2]>,
+}
+
+struct Hotkey {
+    id: ActionId,
+    label: &'static str,
+    binding: Option<(KeyChord, PadChord)>,
+}
+
+impl Hotkey {
+    fn new(host: Host, id: ActionId, label: &'static str) -> Self {
+        Self {
+            id,
+            label,
+            binding: host.actions_ext().get_binding(id),
+        }
+    }
+
+    fn notify_change(&mut self, host: Host) {
+        let actions = host.actions_ext();
+        let Some(current) = actions.get_binding(self.id) else {
+            return;
+        };
+        if self
+            .binding
+            .replace(current)
+            .is_some_and(|last| last != current)
+            && let Some(display) = actions.format_binding(self.id)
+        {
+            host.toast(&format!("Custom Radio · {} — {display}", self.label), 2200);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -185,22 +217,31 @@ impl NativeMod for Radio {
             "Hold D-pad Left and tap X for previous or B for next. Disable to use custom bindings only.",
             true, None, 0,
         ).ok_or("Could not register controller setting")?;
+        let next = host
+            .actions()
+            .action("next_track", "Next song")
+            .default_key(KeyChord::new(VK_RIGHT, MOD_CTRL))
+            .default_pad(PadChord::UNBOUND)
+            .on_trigger(next_song, std::ptr::from_ref(self) as usize)
+            .ok_or("Could not register next song")?;
+        let previous = host
+            .actions()
+            .action("previous_track", "Previous song")
+            .default_key(KeyChord::new(VK_LEFT, MOD_CTRL))
+            .default_pad(PadChord::UNBOUND)
+            .on_trigger(previous_song, std::ptr::from_ref(self) as usize)
+            .ok_or("Could not register previous song")?;
         self.settings
             .set(Settings {
                 enabled,
                 volume,
                 shortcuts,
+                hotkeys: Mutex::new([
+                    Hotkey::new(host, next, "Next song"),
+                    Hotkey::new(host, previous, "Previous song"),
+                ]),
             })
             .map_err(|_| "Already registered")?;
-        host.actions()
-            .action("next_track", "Next song")
-            .default_key(KeyChord::new(VK_RIGHT, MOD_CTRL))
-            .on_trigger(next_song, std::ptr::from_ref(self) as usize)
-            .ok_or("Could not register next song")?;
-        host.actions()
-            .action("previous_track", "Previous song")
-            .on_trigger(previous_song, std::ptr::from_ref(self) as usize)
-            .ok_or("Could not register previous song")?;
         self.station.stage()
     }
 
@@ -220,6 +261,14 @@ impl NativeMod for Radio {
     }
 
     fn overlay(&self, surface: &pengvin_mod::overlay::Overlay) {
+        // The host draws notifications after overlays, even when gameplay ticks stop.
+        if let Some(settings) = self.settings.get()
+            && let Ok(mut hotkeys) = settings.hotkeys.try_lock()
+        {
+            for hotkey in hotkeys.iter_mut() {
+                hotkey.notify_change(self.host);
+            }
+        }
         station::wheel::draw(surface);
     }
 
