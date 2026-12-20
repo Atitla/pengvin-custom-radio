@@ -428,7 +428,7 @@ fn radio_smoke() {
         for (i, ext) in formats.iter().enumerate() {
             std::fs::copy(
                 format!("tone.{ext}"),
-                format!("mods/Custom Radio Music/album/{i} tone.{ext}"),
+                format!("mods/Custom Radio Music/album/{i} L’été à Liège.{ext}"),
             )
             .unwrap();
         }
@@ -451,7 +451,7 @@ fn radio_smoke() {
         assert_eq!(label, "0:01 / 0:02");
         assert!(x > bar[1].0 + bar[1].2 && align == 2);
         let (title, center, top) = TRACK_TITLE.lock().unwrap().clone().unwrap();
-        assert_eq!(title, "0 tone");
+        assert_eq!(title, "0 L'ete a Liege");
         assert!((center - 960.).abs() < 0.1);
         assert!(top > bar[0].1 + 26.); // 16 px text and 10 px vertical padding
         // Start halfway through the WAV and hear 2048 output frames at each speed.
@@ -534,7 +534,7 @@ fn radio_smoke() {
             assert_eq!(PAUSED.load(SeqCst), 0, "source {state:?}");
             draw(&cb);
             assert!(TIME.lock().unwrap().is_some());
-            assert_eq!(TRACK_TITLE.lock().unwrap().as_ref().unwrap().0, "0 tone");
+            assert_eq!(TRACK_TITLE.lock().unwrap().as_ref().unwrap().0, "0 L'ete a Liege");
         }
         assert_eq!(GAIN.load(SeqCst), 30); // half of the configured 60% at 21 m
         tick(Phone, 4);
@@ -577,9 +577,9 @@ fn radio_smoke() {
             assert_eq!(sample(left | input::PAD_X), input::PAD_X);
         }
         tick(Car, 4);
-        assert!(TITLES.lock().unwrap().last().unwrap().ends_with("5 tone"));
+        assert!(TITLES.lock().unwrap().last().unwrap().ends_with("5 L'ete a Liege"));
         draw(&cb);
-        assert_eq!(TRACK_TITLE.lock().unwrap().as_ref().unwrap().0, "5 tone");
+        assert_eq!(TRACK_TITLE.lock().unwrap().as_ref().unwrap().0, "5 L'ete a Liege");
         let before_next = TITLES.lock().unwrap().len();
         assert_eq!(sample(left), 0);
         assert_eq!(sample(left | input::PAD_B), input::PAD_B);
@@ -590,7 +590,7 @@ fn radio_smoke() {
         }
         assert!(ART.load(SeqCst) > 0, "{:?}", log.entries());
         let titles = TITLES.lock().unwrap().clone();
-        assert!(titles[before_next].ends_with("0 tone"));
+        assert!(titles[before_next].ends_with("0 L'ete a Liege"));
         println!("Track notifications: {:?}", &titles[..titles.len().min(9)]);
         assert!(
             log.entries()
@@ -604,7 +604,7 @@ fn radio_smoke() {
         );
         for i in 0..formats.len() {
             assert!(
-                titles.iter().any(|s| s.ends_with(&format!("{i} tone"))),
+                titles.iter().any(|s| s.ends_with(&format!("{i} L'ete a Liege"))),
                 "missing {}",
                 formats[i]
             );

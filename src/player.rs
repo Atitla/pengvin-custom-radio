@@ -17,6 +17,47 @@ use playlist::Playlist;
 
 pub const TICK_TIMEOUT: Duration = Duration::from_millis(350);
 
+// PengVIn's HUD atlas substitutes '?' for missing glyphs. Fold common Latin
+// accents once per track so the toast and the measured wheel text agree.
+fn hud_title(stem: &str) -> String {
+    let mut title = String::with_capacity(stem.len());
+    for ch in stem.chars() {
+        let fallback = match ch {
+            'À'..='Å' => 'A',
+            'à'..='å' => 'a',
+            'Ç' => 'C',
+            'ç' => 'c',
+            'È'..='Ë' => 'E',
+            'è'..='ë' => 'e',
+            'Ì'..='Ï' => 'I',
+            'ì'..='ï' => 'i',
+            'Ñ' => 'N',
+            'ñ' => 'n',
+            'Ò'..='Ö' | 'Ø' => 'O',
+            'ò'..='ö' | 'ø' => 'o',
+            'Ù'..='Ü' => 'U',
+            'ù'..='ü' => 'u',
+            'Ý' | 'Ÿ' => 'Y',
+            'ý' | 'ÿ' => 'y',
+            '‘' | '’' | 'ʼ' => '\'',
+            // Some filesystems store accents separately from their base letter.
+            '\u{0300}'..='\u{036f}' if title.ends_with(|c: char| c.is_ascii_alphabetic()) => {
+                continue;
+            }
+            _ => ch,
+        };
+        title.push(fallback);
+    }
+    title
+}
+
+#[test]
+fn hud_title_handles_precomposed_and_decomposed_accents() {
+    assert_eq!(hud_title("L’été à Liège"), "L'ete a Liege");
+    assert_eq!(hud_title("L'e\u{301}te\u{301} à Liège"), "L'ete a Liege");
+    assert_eq!(hud_title("ÉÈ · Don't – 山"), "EE · Don't – 山");
+}
+
 pub enum Event {
     Library(Library),
     Warning(String),
@@ -221,11 +262,8 @@ impl Player {
             self.retry = Some(Instant::now() + Duration::from_secs(5));
             return;
         };
-        let title: Arc<str> = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into();
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let title: Arc<str> = hud_title(&stem).into();
         let spec = song.spec;
         self.playback = Some(Playback {
             host: self.host,
