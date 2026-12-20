@@ -94,11 +94,14 @@ impl NativeMod for Radio {
     }
 
     fn on_gamepad(&self, slot: u32, connected: bool, pad: &mut Pad) -> u32 {
-        let down = if connected { pad.buttons } else { 0 };
         let Ok(mut controls) = self.controls.lock() else {
             return 0;
         };
-        let (consumed, event) = controls.sample(slot, down);
+        if !connected {
+            controls.sample(slot, &mut Pad::default());
+            return 0;
+        }
+        let (consumed, event) = controls.sample(slot, pad);
         if let Some(event) = event {
             let _ = self.events.send(event);
         }
@@ -129,15 +132,15 @@ impl NativeMod for Radio {
         station::wheel::report(self.host);
         station::wheel::set_open(active && state.can_show_wheel() && self.station.wheel_open());
         let time = Instant::now();
-        if let Ok(mut controls) = self.controls.lock() {
-            controls.set_enabled(
-                state.selected() && config.get_bool(settings.shortcuts),
-                time,
-            );
-        }
+        let shortcuts = state.selected() && config.get_bool(settings.shortcuts);
+        let speed = self
+            .controls
+            .lock()
+            .map_or(1.0, |mut controls| controls.tick(shortcuts, time));
         let _ = self.events.send(Event::Tick {
             time,
             state,
+            speed,
             volume: config.get_int(settings.volume),
             notifications: config.get_bool(settings.notifications),
         });

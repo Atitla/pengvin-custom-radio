@@ -23,6 +23,7 @@ pub enum Event {
     Tick {
         time: Instant,
         state: State,
+        speed: f64,
         volume: i64,
         notifications: bool,
     },
@@ -59,11 +60,16 @@ fn decode<T>(operation: impl FnOnce() -> Result<T, Error>) -> Result<T, String> 
 
 impl Playback {
     /// Returns true only after both the decoder and the host queue have drained.
-    fn pump(&mut self) -> Result<bool, String> {
+    fn pump(&mut self, speed: f64) -> Result<bool, String> {
         const TARGET_FRAMES: usize = RATE as usize / 12;
         const MAX_WRITES: usize = 32;
 
         let audio = self.host.audio();
+        if self.song.speed() != speed {
+            let queued = audio.stream_queued(self.handle);
+            audio.stream_flush(self.handle);
+            self.song.change_speed(speed, queued);
+        }
         for i in 0..MAX_WRITES {
             let queued = audio.stream_queued(self.handle);
             if i == 0 {
@@ -73,7 +79,8 @@ impl Playback {
                 break;
             }
             if !decode(|| self.song.refill())? {
-                return Ok(queued == 0);
+                // Hold at the beginning until rewind is released.
+                return Ok(speed > 0.0 && queued == 0);
             }
             // The queue counts frames, but writes accept individual interleaved samples.
             let written = audio.stream_write(self.handle, self.song.samples());
@@ -102,6 +109,7 @@ struct Player {
     previous: Option<State>,
     last_selected: Option<Instant>,
     playing: bool,
+    speed: f64,
     gain: f32,
     notifications: bool,
     retry: Option<Instant>,
@@ -125,9 +133,13 @@ impl Player {
             Event::Tick {
                 time,
                 state,
+                speed,
                 volume,
                 notifications,
-            } => self.tick(time, state, volume, notifications),
+            } => {
+                self.speed = speed;
+                self.tick(time, state, volume, notifications);
+            }
             Event::Next | Event::Previous if self.playing => {
                 self.playlist.backwards = matches!(event, Event::Previous);
                 self.playback = None;
@@ -151,7 +163,8 @@ impl Player {
         }
         self.previous = Some(state);
         self.last_selected = state.selected().then_some(time);
-        let gain = volume.clamp(0, 100) as f32 / 100.0 * state.gain();
+        let speed_gain = if self.speed == 1.0 { 1.0 } else { 0.15 };
+        let gain = volume.clamp(0, 100) as f32 / 100.0 * state.gain() * speed_gain;
         if self.gain != gain
             && let Some(track) = &self.playback
         {
@@ -276,7 +289,7 @@ impl Player {
         let Some(track) = &mut self.playback else {
             return;
         };
-        match track.pump() {
+        match track.pump(self.speed) {
             Ok(true) => self.playback = None,
             Ok(false) => (),
             Err(error) => self.reject(&error),
@@ -294,6 +307,7 @@ pub fn run(host: Host, events: Receiver<Event>, covers: Sender<Option<PathBuf>>)
         previous: None,
         last_selected: None,
         playing: false,
+        speed: 1.0,
         gain: 0.0,
         notifications: true,
         retry: None,

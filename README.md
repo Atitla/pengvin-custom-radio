@@ -16,6 +16,7 @@ Use only one mod that adds a radio station at a time. PengVIn’s Spotify Radio 
 - Pausing the game also pauses the current track, including on the map and in settings. Unpause to pick up where you left off.
 - Press **Ctrl + Left** for the previous song or **Ctrl + Right** for the next.
 - On Xbox, hold **D-pad Left** first, then tap **X** for previous or **B** for next. You can keep Left held for repeated taps. These shortcuts are on by default and separate from the two controller bindings, which start unbound.
+- Hold **D-pad Left** first, then squeeze **RT** to fast-forward or **LT** to rewind. A light pull starts at **2×** and a full pull reaches **10×**. Playback drops to 15% of your current volume while scanning. Release the trigger or Left to restore normal speed and volume. Rewind stops at the start of the song. Pulling both triggers together returns to normal speed.
 - Under **Pause → Settings → PengVIn → Mods**, turn off **D-pad Left shortcuts** to use custom bindings only. A notification shows each changed binding immediately. PengVIn remembers saved bindings across updates. Reset each song action to restore its defaults.
 - Turn off **Gameplay notifications** (on by default) to hide song and empty-folder notices. Settings confirmations, including key binding changes, still appear.
 - You can also adjust volume or turn off **Play local music** there. To remove the station, disable the package in the launcher before starting the game.

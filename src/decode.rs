@@ -1,4 +1,6 @@
 //! Decode incrementally into the stereo mix used by PengVIn.
+mod transport;
+
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -7,12 +9,13 @@ use symphonia::core::{
     audio::{Channels, SampleBuffer, SignalSpec},
     codecs::{CodecParameters, Decoder},
     errors::Error,
-    formats::FormatReader,
+    formats::{FormatReader, SeekMode, SeekTo},
     io::MediaSourceStream,
     probe::{Hint, ProbeResult},
 };
 
 use crate::mix::{Converter, RATE};
+use transport::{HISTORY, Transport};
 
 pub const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -30,9 +33,8 @@ pub struct Song {
     buffer: SampleBuffer<f32>,
     mix: Option<Converter>,
     stereo: Vec<f32>,
-    offset: usize,
+    transport: Transport,
     ended: bool,
-    written_samples: u64,
     duration: Option<f64>,
 }
 
@@ -80,9 +82,8 @@ impl Song {
             buffer: SampleBuffer::new(0, spec),
             mix: None,
             stereo: Vec::new(),
-            offset: 0,
+            transport: Transport::new(),
             ended: false,
-            written_samples: 0,
             duration,
         };
         if !song.refill()? {
@@ -92,20 +93,58 @@ impl Song {
     }
 
     pub fn samples(&self) -> &[f32] {
-        &self.stereo[self.offset..]
+        self.transport.samples()
     }
 
     pub fn advance(&mut self, written: usize) {
-        self.offset += written;
-        self.written_samples += written as u64;
+        self.transport.advance(written);
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.transport.speed
+    }
+
+    pub fn change_speed(&mut self, speed: f64, queued_frames: usize) {
+        self.transport.change_speed(speed, queued_frames);
     }
 
     pub fn progress(&self, queued_frames: usize) -> Progress {
-        let played = (self.written_samples / 2).saturating_sub(queued_frames as u64);
         Progress {
-            elapsed: played as f64 / f64::from(RATE),
+            elapsed: self.transport.position(queued_frames) / f64::from(RATE),
             duration: self.duration,
         }
+    }
+
+    // Decode an earlier window forward, then read its frames in reverse. Seek to
+    // a packet boundary and account for the actual timestamp returned by the demuxer.
+    fn seek_back(&mut self, frame: usize) -> Result<(), Error> {
+        let params = &self
+            .reader
+            .default_track()
+            .ok_or(Error::Unsupported("no default track"))?
+            .codec_params;
+        let base = params
+            .time_base
+            .unwrap_or_else(|| symphonia::core::units::TimeBase::new(1, self.spec.rate));
+        let start = params.start_ts;
+        let frames_per_tick = f64::from(RATE) * f64::from(base.numer) / f64::from(base.denom);
+        let ts = start + (frame.saturating_sub(HISTORY) as f64 / frames_per_tick) as u64;
+        let seek = self.reader.seek(
+            SeekMode::Accurate,
+            SeekTo::TimeStamp {
+                ts,
+                track_id: self.id,
+            },
+        )?;
+        let actual =
+            (seek.actual_ts.saturating_sub(start) as f64 * frames_per_tick).round() as usize;
+        self.transport.reset_window(actual);
+        self.decoder.reset();
+        if self.mix.is_some() {
+            self.mix = Some(Converter::new(self.spec.rate)?);
+        }
+        self.ended = false;
+        Ok(())
     }
 
     /// Keep unread samples intact across partial host writes.
@@ -113,11 +152,27 @@ impl Song {
         if !self.samples().is_empty() {
             return Ok(true);
         }
+        let needed = self.transport.required();
+        if needed.is_empty() {
+            return Ok(false);
+        }
+        if self.transport.needs_seek(needed.start) {
+            self.seek_back(needed.start)?;
+        }
+        while self.transport.end() < needed.end && self.decode_chunk()? {
+            self.transport.append(&self.stereo);
+        }
+        if self.transport.needs_seek(needed.start) {
+            return Err(Error::DecodeError("seek missed requested audio"));
+        }
+        Ok(self.transport.render())
+    }
+
+    fn decode_chunk(&mut self) -> Result<bool, Error> {
         if self.ended {
             return Ok(false);
         }
         self.stereo.clear();
-        self.offset = 0;
         for _ in 0..128 {
             let packet = match self.reader.next_packet() {
                 Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
@@ -211,4 +266,28 @@ fn local_file() {
         song.spec
     );
     assert!(peak > 0.001 && samples > 0);
+}
+
+#[test]
+#[ignore = "set RADIO_TEST_FILE to an audio file longer than 10 seconds"]
+fn long_track_rewind() {
+    let path = std::env::var_os("RADIO_TEST_FILE").expect("set RADIO_TEST_FILE");
+    let mut song = Song::open(Path::new(&path)).unwrap();
+    song.change_speed(10.0, 0);
+    for _ in 0..90 {
+        assert!(song.refill().unwrap());
+        song.advance(song.samples().len());
+    }
+    assert_eq!(song.progress(0).elapsed, 9.6);
+    song.change_speed(-6.0, 0);
+    let mut frames = 0;
+    while song.refill().unwrap() {
+        frames += song.samples().len() / 2;
+        song.advance(song.samples().len());
+    }
+    assert_eq!(frames, 76800);
+    assert_eq!(song.progress(0).elapsed, 0.);
+    song.change_speed(1.0, 0);
+    assert!(song.refill().unwrap());
+    assert_eq!(song.samples().len(), 1024);
 }

@@ -5,7 +5,7 @@ use std::time::Instant;
 use pengvin_mod::Host;
 use pengvin_mod::actions::{ActionId, KeyChord, PadChord};
 use pengvin_mod::config::ConfigId;
-use pengvin_mod::input::{MOD_CTRL, PAD_B, PAD_DPAD_LEFT, PAD_X, VK_LEFT, VK_RIGHT};
+use pengvin_mod::input::{MOD_CTRL, PAD_B, PAD_DPAD_LEFT, PAD_X, Pad, VK_LEFT, VK_RIGHT};
 
 use crate::{
     Radio,
@@ -93,7 +93,7 @@ impl Settings {
                 "D-pad Left shortcuts",
                 concat!(
                     "Hold D-pad Left and tap X for previous or B for next. ",
-                    "Disable to use custom bindings only."
+                    "Hold RT to fast-forward or LT to rewind (2–10×)."
                 ),
                 true,
                 None,
@@ -149,14 +149,49 @@ pub struct Controls {
 struct Buttons {
     last: u32,
     consumed: u32,
+    left: Trigger,
+    right: Trigger,
+    speed: Option<(Instant, f64)>,
+}
+
+#[derive(Default)]
+struct Trigger {
+    down: bool,
+    captured: bool,
+}
+
+impl Trigger {
+    fn sample(&mut self, pressure: &mut f32, armed: bool) -> Option<f64> {
+        const DEAD_ZONE: f32 = 0.05;
+        let pressed = *pressure >= DEAD_ZONE;
+        // Don't steal throttle or brake if it was already down when Left was pressed.
+        self.captured = armed && pressed && (!self.down || self.captured);
+        self.down = pressed;
+        if !self.captured {
+            return None;
+        }
+        let depth = (pressure.min(1.0) - DEAD_ZONE) / (1.0 - DEAD_ZONE);
+        *pressure = 0.0;
+        Some(2.0 + 8.0 * f64::from(depth))
+    }
 }
 
 impl Buttons {
     // PengVIn sorts PadChord buttons face-first. Require Left on the prior sample instead.
-    fn sample(&mut self, down: u32, active: bool) -> Option<Event> {
+    fn sample(&mut self, pad: &mut Pad, active: bool) -> Option<Event> {
+        let down = pad.buttons;
         let last = std::mem::replace(&mut self.last, down);
+        let armed = active && down & last & PAD_DPAD_LEFT != 0;
+        let left = self.left.sample(&mut pad.left_trigger, armed);
+        let right = self.right.sample(&mut pad.right_trigger, armed);
+        self.speed = match (left, right) {
+            (Some(rate), None) => Some((Instant::now(), -rate)),
+            (None, Some(rate)) => Some((Instant::now(), rate)),
+            _ => None,
+        };
+
         self.consumed &= down;
-        if !active || down & last & PAD_DPAD_LEFT == 0 {
+        if !armed {
             return None;
         }
         let pressed = down & !last & (PAD_X | PAD_B);
@@ -170,18 +205,32 @@ impl Buttons {
 }
 
 impl Controls {
-    pub fn set_enabled(&mut self, enabled: bool, time: Instant) {
+    pub fn tick(&mut self, enabled: bool, time: Instant) -> f64 {
         self.last_enabled = enabled.then_some(time);
+        let mut speed = None;
+        for pad in &mut self.pads {
+            if !enabled
+                || pad
+                    .speed
+                    .is_some_and(|(t, _)| time.duration_since(t) >= TICK_TIMEOUT)
+            {
+                pad.speed = None;
+                pad.left.captured = false;
+                pad.right.captured = false;
+            }
+            speed = speed.or(pad.speed);
+        }
+        speed.map_or(1.0, |(_, rate)| rate)
     }
 
-    pub fn sample(&mut self, slot: u32, down: u32) -> (u32, Option<Event>) {
+    pub fn sample(&mut self, slot: u32, pad: &mut Pad) -> (u32, Option<Event>) {
         let active = self
             .last_enabled
             .is_some_and(|t| t.elapsed() < TICK_TIMEOUT);
         let Some(buttons) = self.pads.get_mut(slot as usize) else {
             return (0, None);
         };
-        let event = buttons.sample(down, active);
+        let event = buttons.sample(pad, active);
         (buttons.consumed, event)
     }
 }
@@ -209,17 +258,28 @@ mod tests {
     #[test]
     fn shortcut_requires_left_first_and_fires_once_per_tap() {
         let mut buttons = Buttons::default();
-        let chord = PAD_DPAD_LEFT | PAD_X;
-        assert!(buttons.sample(chord, true).is_none());
+        let mut chord = Pad {
+            buttons: PAD_DPAD_LEFT | PAD_X,
+            ..Pad::default()
+        };
+        let mut left = Pad {
+            buttons: PAD_DPAD_LEFT,
+            ..Pad::default()
+        };
+        assert!(buttons.sample(&mut chord, true).is_none());
         assert_eq!(buttons.consumed, 0);
-        buttons.sample(PAD_DPAD_LEFT, true);
-        assert!(matches!(buttons.sample(chord, true), Some(Event::Previous)));
-        assert!(buttons.sample(chord, true).is_none());
-        assert_eq!(buttons.consumed, PAD_X);
-        buttons.sample(PAD_DPAD_LEFT, true);
-        assert_eq!(buttons.consumed, 0);
+        buttons.sample(&mut left, true);
         assert!(matches!(
-            buttons.sample(PAD_DPAD_LEFT | PAD_B, true),
+            buttons.sample(&mut chord, true),
+            Some(Event::Previous)
+        ));
+        assert!(buttons.sample(&mut chord, true).is_none());
+        assert_eq!(buttons.consumed, PAD_X);
+        buttons.sample(&mut left, true);
+        assert_eq!(buttons.consumed, 0);
+        chord.buttons = PAD_DPAD_LEFT | PAD_B;
+        assert!(matches!(
+            buttons.sample(&mut chord, true),
             Some(Event::Next)
         ));
     }
@@ -227,13 +287,63 @@ mod tests {
     #[test]
     fn pads_are_independent_and_stale_ticks_disable_shortcuts() {
         let mut controls = Controls::default();
-        controls.set_enabled(true, Instant::now());
-        controls.sample(0, PAD_DPAD_LEFT);
-        let chord = PAD_DPAD_LEFT | PAD_B;
-        assert!(controls.sample(1, chord).1.is_none());
-        assert!(controls.sample(8, chord).1.is_none());
-        controls.set_enabled(true, Instant::now() - TICK_TIMEOUT);
-        assert!(controls.sample(0, chord).1.is_none());
-        assert_eq!(controls.sample(0, 0).0, 0);
+        controls.tick(true, Instant::now());
+        let mut pad = Pad {
+            buttons: PAD_DPAD_LEFT,
+            ..Pad::default()
+        };
+        controls.sample(0, &mut pad);
+        pad.buttons |= PAD_B;
+        assert!(controls.sample(1, &mut pad).1.is_none());
+        assert!(controls.sample(8, &mut pad).1.is_none());
+        controls.tick(true, Instant::now() - TICK_TIMEOUT);
+        assert!(controls.sample(0, &mut pad).1.is_none());
+        assert_eq!(controls.sample(0, &mut Pad::default()).0, 0);
+    }
+
+    fn pull(controls: &mut Controls, buttons: u32, lt: f32, rt: f32) -> (f64, f32, f32) {
+        let mut pad = Pad {
+            buttons,
+            left_trigger: lt,
+            right_trigger: rt,
+            ..Pad::default()
+        };
+        controls.sample(0, &mut pad);
+        let speed = controls.tick(true, Instant::now());
+        (speed, pad.left_trigger, pad.right_trigger)
+    }
+
+    #[test]
+    fn trigger_pressure_controls_direction_and_release() {
+        let mut controls = Controls::default();
+        let left = PAD_DPAD_LEFT;
+        pull(&mut controls, left, 0., 0.);
+        assert_eq!(pull(&mut controls, left, 0., 0.02), (1., 0., 0.02));
+        assert_eq!(pull(&mut controls, left, 0., 0.05), (2., 0., 0.));
+        assert!((pull(&mut controls, left, 0., 0.525).0 - 6.).abs() < 0.001);
+        assert_eq!(pull(&mut controls, left, 0., 1.), (10., 0., 0.));
+        assert_eq!(pull(&mut controls, left, 1., 1.), (1., 0., 0.));
+        assert_eq!(pull(&mut controls, left, 1., 0.), (-10., 0., 0.));
+        assert_eq!(pull(&mut controls, left, 0.05, 0.), (-2., 0., 0.));
+        assert_eq!(pull(&mut controls, left, 0., 0.), (1., 0., 0.));
+        assert_eq!(pull(&mut controls, left, 0., 1.).0, 10.);
+        assert_eq!(pull(&mut controls, 0, 0., 1.), (1., 0., 1.));
+    }
+
+    #[test]
+    fn driving_inputs_pass_through_and_stale_or_disabled_shortcuts_reset_speed() {
+        let mut controls = Controls::default();
+        let left = PAD_DPAD_LEFT;
+        pull(&mut controls, 0, 0., 1.);
+        for _ in 0..2 {
+            assert_eq!(pull(&mut controls, left, 0., 1.), (1., 0., 1.));
+        }
+        pull(&mut controls, left, 0., 0.);
+        assert_eq!(pull(&mut controls, left, 0., 1.).0, 10.);
+        assert_eq!(controls.tick(true, Instant::now() + TICK_TIMEOUT), 1.);
+        pull(&mut controls, left, 0., 0.);
+        assert_eq!(pull(&mut controls, left, 1., 0.).0, -10.);
+        assert_eq!(controls.tick(false, Instant::now()), 1.);
+        assert_eq!(pull(&mut controls, left, 1., 0.), (1., 1., 0.));
     }
 }

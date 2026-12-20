@@ -37,6 +37,8 @@ fn radio_smoke() {
     static OPENED: AtomicUsize = AtomicUsize::new(0);
     static FLUSHED: AtomicUsize = AtomicUsize::new(0);
     static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+    // During the trigger test, advance the host clock by draining this many queued frames.
+    static QUEUE: AtomicUsize = AtomicUsize::new(usize::MAX);
     static GAIN: AtomicUsize = AtomicUsize::new(0);
     static PAUSED: AtomicUsize = AtomicUsize::new(0);
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
@@ -267,9 +269,16 @@ fn radio_smoke() {
         if pcm.iter().any(|s| s.abs() > 0.001) {
             SAMPLES.fetch_add(accepted, SeqCst);
         }
+        if QUEUE.load(SeqCst) != usize::MAX {
+            QUEUE.fetch_add(accepted / 2, SeqCst);
+        }
         accepted
     }
     unsafe extern "C" fn queued(_: usize, _: u32) -> usize {
+        let frames = QUEUE.load(SeqCst);
+        if frames != usize::MAX {
+            return frames;
+        }
         // Hold both tracks while testing previous and next.
         if CLOSED.load(SeqCst) < 2 && SAMPLES.load(SeqCst) > 106_000 {
             5000
@@ -285,6 +294,9 @@ fn radio_smoke() {
         true
     }
     unsafe extern "C" fn flush(_: usize, _: u32) -> bool {
+        if QUEUE.load(SeqCst) != usize::MAX {
+            QUEUE.store(0, SeqCst);
+        }
         FLUSHED.fetch_add(1, SeqCst);
         true
     }
@@ -442,6 +454,37 @@ fn radio_smoke() {
         assert_eq!(title, "0 tone");
         assert!((center - 960.).abs() < 0.1);
         assert!(top > bar[0].1 + 26.); // 16 px text and 10 px vertical padding
+        // Start halfway through the WAV and hear 2048 output frames at each speed.
+        QUEUE.store(5000, SeqCst);
+        let mut pad = Pad { buttons: input::PAD_DPAD_LEFT, ..Pad::default() };
+        let input = |pad: &mut Pad, connected| unsafe {
+            cb.on_gamepad.unwrap()(cb.user, 0, connected, pad)
+        };
+        input(&mut pad, true);
+        let mut position = 48000.0;
+        for (lt, rt, connected, speed) in [
+            (0., 1., true, 10.),
+            (1., 0., true, -10.),
+            (1., 0., false, 1.),
+        ] {
+            pad.left_trigger = lt;
+            pad.right_trigger = rt;
+            input(&mut pad, connected);
+            if connected {
+                assert_eq!((pad.left_trigger, pad.right_trigger), (0., 0.));
+            }
+            tick(Car, 2);
+            assert!(QUEUE.load(SeqCst) >= 4000);
+            assert_eq!(GAIN.load(SeqCst), if connected { 9 } else { 60 });
+            QUEUE.fetch_sub(2048, SeqCst);
+            tick(Car, 2);
+            draw(&cb);
+            position += 2048.0 * speed;
+            let bar = BAR.lock().unwrap();
+            assert!((bar[2].2 / bar[1].2 - position / 96000.).abs() < 0.005);
+        }
+        assert_eq!(FLUSHED.load(SeqCst), 3);
+        QUEUE.store(usize::MAX, SeqCst);
         // Scroll the custom tile one cell away while audio is still playing.
         let tile_x = CONTEXT + 0x3000 + 6 * 0x400 + 0x120;
         put(tile_x, &906f32.to_le_bytes());
@@ -583,7 +626,7 @@ fn radio_smoke() {
     result.unwrap();
     assert_eq!(snapshot(), original);
     assert_eq!(OPENED.load(SeqCst), CLOSED.load(SeqCst));
-    assert_eq!(FLUSHED.load(SeqCst), CLOSED.load(SeqCst));
+    assert_eq!(FLUSHED.load(SeqCst), CLOSED.load(SeqCst) + 3);
 
     // A changed hidden slot also invalidates the snapshot, even if ours is intact.
     *SCENARIO.lock().unwrap() = Off;
