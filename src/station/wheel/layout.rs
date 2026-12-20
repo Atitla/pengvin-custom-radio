@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use super::{EDGE_REBUILT, Rect, Sample, Tile};
-use crate::station::Services;
+use super::{EDGE_REBUILT, Rect, SLOT_TOLERANCE, Sample, Tile};
+use crate::station::Game;
 
 const SCREEN: u32 = 0x2c790e9c;
 const TEXT: usize = 0x61a2c90;
@@ -14,11 +14,11 @@ const IMAGE: usize = 0x619dba0;
 const LIST: usize = 0x631b060;
 const CAROUSEL_NAME: u32 = 0x01d5b133;
 const ICON_NAME: u32 = 0xfdfa48e7;
-const NAMES: [u32; 3] = [0xf73ec61a, 0x9809dd82, 0x9cd9cb41];
+const TEXT_NAMES: [u32; 3] = [0xf73ec61a, 0x9809dd82, 0x9cd9cb41];
 
 impl Rect {
-    fn read(s: &Services, widget: usize) -> Option<Self> {
-        let bytes = s.read::<16>(widget + 0x118)?;
+    fn read(game: &Game, widget: usize) -> Option<Self> {
+        let bytes = game.read::<16>(widget + 0x118)?;
         let mut values = [0.; 4];
         for (value, raw) in values.iter_mut().zip(bytes.as_chunks::<4>().0) {
             *value = f32::from_le_bytes(*raw);
@@ -40,7 +40,8 @@ impl Rect {
     }
 }
 
-struct Registry {
+#[derive(Default)]
+struct WheelWidgets {
     context: usize,
     slots: usize,
     count: usize,
@@ -50,143 +51,140 @@ struct Registry {
 }
 
 thread_local! {
-    static REGISTRY: RefCell<Option<Registry>> = const { RefCell::new(None) };
+    static WIDGETS: RefCell<Option<WheelWidgets>> = const { RefCell::new(None) };
 }
 
 // Ignore unrelated layouts. Once the radio screen is identified, unreadable
 // geometry hides the tile immediately.
-pub(super) fn measure(s: &Services, context: usize) -> Option<Sample> {
-    let count = s.u32(context + 0x12e4)? as usize;
+pub(super) fn measure(game: &Game, context: usize) -> Option<Sample> {
+    let count = game.u32(context + 0x12e4)? as usize;
     if !(1..=4096).contains(&count) {
         return None;
     }
-    let slots = s.ptr(context + 0x12e8)?;
-    refresh_registry(s, context, slots, count)?;
-    let found = REGISTRY.with(|cache| sample(s, cache.try_borrow().ok()?.as_ref()?));
-    Some(found.unwrap_or(Sample::Hidden))
-}
-
-fn widget(
-    s: &Services,
-    registry: &Registry,
-    index: usize,
-    class: usize,
-    name: u32,
-) -> Option<usize> {
-    if index >= registry.count {
+    let slots = game.ptr(context + 0x12e8)?;
+    // The title builds a registry of over 2,200 widgets. Skip unrelated screens.
+    if game.u32(game.ptr(slots)? + 0x80)? != SCREEN {
         return None;
     }
-    let w = s.ptr(registry.slots + index * 8)?;
-    (s.ptr(w)? == s.base + class
-        && s.u32(w + 0x80)? == SCREEN
-        && s.u32(w + 0x130)? == index as u32
-        && s.u32(w + 0x134)? == name)
-        .then_some(w)
-}
-
-fn refresh_registry(s: &Services, context: usize, slots: usize, count: usize) -> Option<()> {
-    // Ignore other screens before scanning. The active radio registry grows as
-    // the vehicle carousel is created (over 2,200 entries on this title build).
-    if s.u32(s.ptr(slots)? + 0x80)? != SCREEN {
-        return None;
-    }
-    REGISTRY.with(|cache| {
+    WIDGETS.with(|cache| {
         let mut cache = cache.try_borrow_mut().ok()?;
-        if let Some(registry) = cache.as_ref()
-            && (registry.context, registry.slots, registry.count) == (context, slots, count)
-            && NAMES.iter().enumerate().all(|(i, n)| {
-                registry.fields[i]
-                    .is_some_and(|index| widget(s, registry, index, TEXT, *n).is_some())
-            })
-        {
-            return Some(());
+        let valid = cache.as_ref().is_some_and(|widgets| {
+            (widgets.context, widgets.slots, widgets.count) == (context, slots, count)
+                && widgets.text_fields_match(game)
+        });
+        if !valid {
+            *cache = Some(WheelWidgets::scan(game, context, slots, count)?);
         }
-        let mut registry = Registry {
-            context,
-            slots,
-            count,
-            fields: [None; 3],
-            list: 0,
-            images: Vec::new(),
-        };
-        for i in 0..count {
-            let Some(w) = s.ptr(slots + i * 8) else {
-                continue;
-            };
-            if s.u32(w + 0x80) != Some(SCREEN) || s.u32(w + 0x130) != Some(i as u32) {
-                continue;
-            }
-            let class = s.ptr(w)?;
-            let name = s.u32(w + 0x134)?;
-            if class == s.base + TEXT {
-                if let Some(f) = NAMES.iter().position(|n| *n == name)
-                    && registry.fields[f].replace(i).is_some()
-                {
-                    return None;
-                }
-            } else if class == s.base + LIST && name == CAROUSEL_NAME {
-                registry.list = i;
-            } else if class == s.base + IMAGE && name == ICON_NAME {
-                registry.images.push(i);
-            }
-        }
-        registry.fields[0]?;
-        *cache = Some(registry);
-        Some(())
+        Some(sample(game, cache.as_ref()?).unwrap_or(Sample::Hidden))
     })
 }
 
-fn visible(s: &Services, mut w: usize, root: usize) -> bool {
+impl WheelWidgets {
+    fn screen_widget(&self, game: &Game, index: usize) -> Option<usize> {
+        if index >= self.count {
+            return None;
+        }
+        let address = game.ptr(self.slots + index * 8)?;
+        (game.u32(address + 0x80)? == SCREEN && game.u32(address + 0x130)? == index as u32)
+            .then_some(address)
+    }
+
+    fn named_widget(&self, game: &Game, index: usize, class: usize, name: u32) -> Option<usize> {
+        let address = self.screen_widget(game, index)?;
+        (game.ptr(address)? == game.base + class && game.u32(address + 0x134)? == name)
+            .then_some(address)
+    }
+
+    fn text_fields_match(&self, game: &Game) -> bool {
+        self.fields
+            .into_iter()
+            .zip(TEXT_NAMES)
+            .all(|(field, name)| {
+                field.is_some_and(|index| self.named_widget(game, index, TEXT, name).is_some())
+            })
+    }
+
+    fn scan(game: &Game, context: usize, slots: usize, count: usize) -> Option<Self> {
+        let mut widgets = Self {
+            context,
+            slots,
+            count,
+            ..Self::default()
+        };
+        for index in 0..count {
+            let Some(address) = widgets.screen_widget(game, index) else {
+                continue;
+            };
+            let class = game.ptr(address)?;
+            let name = game.u32(address + 0x134)?;
+            if class == game.base + TEXT {
+                if let Some(field) = TEXT_NAMES.iter().position(|&id| id == name)
+                    && widgets.fields[field].replace(index).is_some()
+                {
+                    return None;
+                }
+            } else if class == game.base + LIST && name == CAROUSEL_NAME {
+                widgets.list = index;
+            } else if class == game.base + IMAGE && name == ICON_NAME {
+                widgets.images.push(index);
+            }
+        }
+        widgets.fields[0]?;
+        Some(widgets)
+    }
+}
+
+fn visible(game: &Game, mut widget: usize, root: usize) -> bool {
     // The native UI forwards +0x155 to its render object's visibility setter
     // (0x591980 / 0x5915b0). Layout and app activation alone do not imply
     // visibility: the radio carousel remains allocated behind the weapon menu.
     for _ in 0..64 {
-        if s.u8(w + 0x155) != Some(1) {
+        if game.u8(widget + 0x155) != Some(1) {
             return false;
         }
-        if w == root {
+        if widget == root {
             return true;
         }
-        let Some(parent) = s.ptr(w + 0x70) else {
+        let Some(parent) = game.ptr(widget + 0x70) else {
             return false;
         };
-        w = parent;
+        widget = parent;
     }
     false
 }
 
 // Only consider icon bindings inside the actual scrolling viewport. Near
 // station 0 the native list can have a second copy beyond the opposite edge.
-fn sample(s: &Services, registry: &Registry) -> Option<Sample> {
-    let list = widget(s, registry, registry.list, LIST, CAROUSEL_NAME)?;
-    let root = registry.context + 0x18;
-    if s.u32(list + 0x1c4)? != 25 || !visible(s, list, root) {
+fn sample(game: &Game, widgets: &WheelWidgets) -> Option<Sample> {
+    let list = widgets.named_widget(game, widgets.list, LIST, CAROUSEL_NAME)?;
+    let root = widgets.context + 0x18;
+    if game.u32(list + 0x1c4)? != 25 || !visible(game, list, root) {
         return None;
     }
-    let viewport = s.ptr(list + 0x70)?;
-    if s.ptr(viewport)? != s.base + 0x6311690 {
+    let viewport = game.ptr(list + 0x70)?;
+    if game.ptr(viewport)? != game.base + 0x6311690 {
         return None;
     }
-    let clip = Rect::read(s, viewport)?;
-    let scroll = Rect::read(s, list)?;
-    let root_rect = Rect::read(s, root)?;
+    let clip = Rect::read(game, viewport)?;
+    let scroll = Rect::read(game, list)?;
+    let root_rect = Rect::read(game, root)?;
     let now = Instant::now();
-    let mut unbound = None;
+    let mut custom_tile = None;
     let mut occupied = 0u8; // Bits 0 through 4 correspond to slots -2 through +2.
-    let mut reference = None;
-    let mut bound_count = 0;
-    for &index in &registry.images {
-        let w = widget(s, registry, index, IMAGE, ICON_NAME)?;
-        let Some(content) = s.ptr(w + 0x70) else {
+    let mut aligned_tile = None;
+    let mut stock_count = 0;
+    for &index in &widgets.images {
+        let icon = widgets.named_widget(game, index, IMAGE, ICON_NAME)?;
+        let Some(content) = game.ptr(icon + 0x70) else {
             continue;
         };
-        let Some(cell) = s.ptr(content + 0x70) else {
+        let Some(cell) = game.ptr(content + 0x70) else {
             continue;
         };
-        if s.ptr(cell + 0x70) != Some(list) {
+        if game.ptr(cell + 0x70) != Some(list) {
             continue;
         }
-        let mut rect = Rect::read(s, content)?;
+        let mut rect = Rect::read(game, content)?;
         if rect.w <= 0. || rect.h <= 0. {
             continue;
         }
@@ -200,44 +198,39 @@ fn sample(s: &Services, registry: &Registry) -> Option<Sample> {
         if !tile.intersects() {
             continue;
         }
-        let bound = s.u64(w + 0x178)? != 0;
-        if !visible(s, w, root) {
+        let has_image = game.u64(icon + 0x178)? != 0;
+        if !visible(game, icon, root) {
             continue;
         }
+        // The custom station is the only visible tile without a stock texture.
+        if !has_image {
+            if custom_tile.replace(tile).is_some() {
+                return Some(Sample::Rebinding);
+            }
+            continue;
+        }
+        stock_count += 1;
+        // A partially clipped sixth image can appear during a scroll.
         let offset = tile.offset();
         let slot = offset.round();
-        if bound {
-            bound_count += 1;
-            // Record the stock slots only when aligned. During scrolling
-            // there can be a partially clipped sixth image.
-            if (slot - offset).abs() < 0.025 && slot.abs() <= 2. {
-                occupied |= 1 << (slot as i32 + 2);
-                reference = Some(tile);
-            }
-        } else if unbound.replace(tile).is_some() {
-            return Some(Sample::Rebinding);
+        if (slot - offset).abs() < SLOT_TOLERANCE && slot.abs() <= 2. {
+            occupied |= 1 << (slot as i32 + 2);
+            aligned_tile = Some(tile);
         }
     }
     if occupied == 0b11111 {
         return Some(Sample::Hidden);
     }
-    if let Some(tile) = unbound {
+    if let Some(tile) = custom_tile {
         return Some(Sample::Found(tile));
     }
     // At the seam the title may omit the custom sprite entirely. Reconstruct
     // only a missing *outer* cell, with four aligned, visible neighbors.
-    if bound_count == 4
-        && let Some(tile) = reference
-    {
-        let outer = match occupied {
-            0b11110 => Some(-2.),
-            0b01111 => Some(2.),
-            _ => None,
-        };
-        if let Some(offset) = outer {
-            EDGE_REBUILT.store(true, Ordering::Release);
-            return Some(Sample::Found(tile.at_offset(offset)));
-        }
-    }
-    Some(Sample::Rebinding)
+    let (tile, offset) = match (stock_count, occupied, aligned_tile) {
+        (4, 0b11110, Some(tile)) => (tile, -2.),
+        (4, 0b01111, Some(tile)) => (tile, 2.),
+        _ => return Some(Sample::Rebinding),
+    };
+    EDGE_REBUILT.store(true, Ordering::Release);
+    Some(Sample::Found(tile.at_offset(offset)))
 }

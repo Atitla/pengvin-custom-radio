@@ -91,18 +91,24 @@ impl Converter {
     }
 }
 
+#[cfg(test)]
+fn convert_packets(rate: u32, channels: usize, input: &[f32], packet_size: usize) -> Vec<f32> {
+    let mut converter = Converter::new(rate).unwrap();
+    let mut output = Vec::new();
+    for packet in input.chunks(packet_size) {
+        converter.push(packet, channels, &mut output).unwrap();
+    }
+    let mut tail = Vec::new();
+    converter.finish(&mut tail).unwrap();
+    output.extend(tail);
+    output
+}
+
 #[test]
 fn irregular_packets_preserve_duration_and_duplicate_mono() {
     for rate in [8_000, 44_100, 96_000, 192_000] {
-        let mut mix = Converter::new(rate).unwrap();
-        let mut output = Vec::new();
         let input = vec![0.4; rate as usize];
-        for packet in input.chunks(771) {
-            mix.push(packet, 1, &mut output).unwrap();
-        }
-        let mut tail = Vec::new();
-        mix.finish(&mut tail).unwrap();
-        output.extend(tail);
+        let output = convert_packets(rate, 1, &input, 771);
         assert_eq!(output.len(), RATE as usize * 2);
         assert!(output.as_chunks::<2>().0.iter().all(|s| s[0] == s[1]));
         assert!((output[24000] - 0.4).abs() < 0.01);
@@ -111,15 +117,8 @@ fn irregular_packets_preserve_duration_and_duplicate_mono() {
 
 #[test]
 fn stereo_channels_stay_distinct_across_packet_boundaries() {
-    let mut mix = Converter::new(44_100).unwrap();
-    let mut output = Vec::new();
     let samples = [0.25, -0.5].repeat(4410);
-    for packet in samples.chunks(750) {
-        mix.push(packet, 2, &mut output).unwrap();
-    }
-    let mut tail = Vec::new();
-    mix.finish(&mut tail).unwrap();
-    output.extend(tail);
+    let output = convert_packets(44_100, 2, &samples, 750);
     assert_eq!(output.len(), 4800 * 2);
     // Compare steady-state frames away from the filter's start and end.
     for &[left, right] in output[512..output.len() - 512].as_chunks::<2>().0 {

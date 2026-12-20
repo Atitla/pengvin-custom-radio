@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use pengvin_mod::overlay::Overlay;
 
-use super::{COVER_DRAWN, LOGO_DRAWN, Rect, Tile};
+use super::{COVER_DRAWN, LOGO_DRAWN, Rect, SLOT_TOLERANCE, Tile};
 use crate::decode::Progress;
 
 const COVER_KEY: u64 = 0x4d4f4446434f5652;
@@ -39,7 +39,7 @@ pub fn set_progress(progress: Option<NowPlaying>) {
 
 pub(super) fn draw(overlay: &Overlay, tile: Tile) {
     let (rect, clip) = (tile.rect, tile.clip);
-    if tile.offset().abs() < 0.025 {
+    if tile.offset().abs() < SLOT_TOLERANCE {
         let current = PROGRESS.lock().ok().and_then(|p| p.clone());
         if let Some((progress, title)) = current {
             playback_bar(overlay, clip, progress, &title);
@@ -124,25 +124,14 @@ fn playback_bar(overlay: &Overlay, clip: Rect, progress: Progress, title: &str) 
     }
     let bar_y = y + height * 0.5 - 2. * scale;
     overlay.rect(x, y, width, height, [0.04, 0.03, 0.09, 0.82], height * 0.5);
-    overlay.rect(
-        x + pad,
-        bar_y,
-        track,
-        4. * scale,
-        [1., 1., 1., 0.32],
-        2. * scale,
-    );
+    let draw_bar = |length, color| {
+        overlay.rect(x + pad, bar_y, length, 4. * scale, color, 2. * scale);
+    };
+    draw_bar(track, [1., 1., 1., 0.32]);
     if let Some(duration) = progress.duration {
         let fill = (progress.elapsed / duration).min(1.) as f32 * track;
         if fill > 0. {
-            overlay.rect(
-                x + pad,
-                bar_y,
-                fill,
-                4. * scale,
-                [1., 0.78, 0.29, 1.],
-                2. * scale,
-            );
+            draw_bar(fill, [1., 0.78, 0.29, 1.]);
         }
     }
     overlay.text(x + width - pad, y + 5. * scale, &label, scale, [1.; 4], 2);

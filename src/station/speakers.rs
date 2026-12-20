@@ -7,26 +7,22 @@ use std::sync::{
 
 use pengvin_mod::hooks::Regs;
 
-use super::{LIVE, Services, checksum};
+use super::{Game, LIVE};
 
 const OVERRIDE: usize = 0x4bf73e0;
 const LIMIT: usize = 32;
 static GATE: AtomicU64 = AtomicU64::new(0);
 static OBJECTS: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 
-pub(super) fn stage(s: &Services) -> bool {
-    let mut head = [0; 9];
-    if OVERRIDE + head.len() > s.host.title_image_size() as usize
-        || s.bytes(s.base + OVERRIDE, &mut head).is_none()
-        || checksum(&head) != 0xefedce5452a577ac
-    {
+pub(super) fn stage(game: &Game) -> bool {
+    let Ok(head) = game.verified_code(OVERRIDE, 9, 0xefedce5452a577ac) else {
         return false;
-    }
+    };
     // SAFETY: the first five verified bytes are push rsi and sub rsp, 0x40.
     // Listen before the first gameplay tick so we also see radios at load.
     let staged = unsafe {
-        s.host.hooks().stage_entry(
-            s.base + OVERRIDE,
+        game.host.hooks().stage_entry(
+            game.base + OVERRIDE,
             &head[..5],
             Some(observe),
             None,
@@ -46,15 +42,15 @@ pub(super) fn stop() {
 unsafe extern "C" fn observe(_: usize, regs: *mut Regs) {
     let _ = std::panic::catch_unwind(|| {
         let live = LIVE.try_read().ok()?;
-        let s = live.as_ref()?;
+        let game = live.as_ref()?;
         // Win64 RCX points to the native context. Its first field points
         // to argument cells, and the count is a 32-bit field at +0x10.
         let context = unsafe { (*regs).rcx } as usize;
-        if s.u32(context.checked_add(0x10)?)? < 2 {
+        if game.u32(context.checked_add(0x10)?)? < 2 {
             return None;
         }
-        let args = s.ptr(context)?;
-        let entity = [s.u64(args)?, s.u64(args.checked_add(8)?)?];
+        let args = game.ptr(context)?;
+        let entity = [game.u64(args)?, game.u64(args.checked_add(8)?)?];
         if entity != [0; 2] {
             let mut list = OBJECTS.lock().ok()?;
             list.retain(|h| *h != entity);

@@ -2,7 +2,7 @@
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
 
-use crate::library::{Library, Stamp};
+use crate::library::{Library, Stamp, retain_unchanged};
 
 #[derive(Default)]
 pub(super) struct Playlist {
@@ -37,8 +37,7 @@ impl Playlist {
     // Keep the cursor even after deletion so the next search starts at its former position.
     pub(super) fn replace(&mut self, files: Library) -> bool {
         let current_changed = files.get(&self.cursor) != self.files.get(&self.cursor);
-        self.failed
-            .retain(|path, stamp| files.get(path) == Some(stamp));
+        retain_unchanged(&mut self.failed, &files);
         self.files = files;
         current_changed
     }
@@ -47,18 +46,16 @@ impl Playlist {
         if self.files.len() == self.failed.len() {
             return None;
         }
+        let playable = |&(path, _): &_| !self.failed.contains_key(path);
         if self.backwards {
-            return self
+            let before = self.files.range::<PathBuf, _>(..&self.cursor);
+            before.rev().chain(self.files.iter().rev()).find(playable)
+        } else {
+            let after = self
                 .files
-                .range::<PathBuf, _>(..&self.cursor)
-                .rev()
-                .chain(self.files.iter().rev())
-                .find(|(path, _)| !self.failed.contains_key(*path));
+                .range::<PathBuf, _>((Excluded(&self.cursor), Unbounded));
+            after.chain(&self.files).find(playable)
         }
-        self.files
-            .range::<PathBuf, _>((Excluded(&self.cursor), Unbounded))
-            .chain(&self.files)
-            .find(|(path, _)| !self.failed.contains_key(*path))
     }
 }
 

@@ -13,16 +13,19 @@ use std::sync::{
 
 use pengvin_mod::{Host, LogLevel};
 
+use crate::receiver::Receiver;
 use registry::Registry;
 
 static HOOK_GATE: AtomicU64 = AtomicU64::new(0);
-static LIVE: RwLock<Option<Services>> = RwLock::new(None);
+static LIVE: RwLock<Option<Game>> = RwLock::new(None);
 const WKTT_KEY: u32 = 0x8aa15692;
 pub const STATION_KEY: u32 = 0x4d4f4446; // MODF
 pub const STOCK_UNLOCKED: usize = 22;
 
 // Build 1.0.2.1 only. FNV-1a checks of the SDK example's contract sites.
 // Recompute with tests/contracts.py. Instruction bytes come from the running title.
+const LABEL_LOOKUP: usize = 0x4ffe10;
+const WHEEL_LAYOUT: usize = 0x530d5e0;
 const SITES: &[(usize, usize, u64)] = &[
     (0x4b40, 16, 0x84b4a8f4d8dcb2fc),
     (0x4d9dab0, 16, 0xcd8ed4f1e2d504f9),
@@ -35,8 +38,6 @@ const SITES: &[(usize, usize, u64)] = &[
     (0x12ac20, 26, 0xe81de2710d748083),
     (0x530d3f2, 8, 0x5420dcbb6055a6a2),
     (0x530d61d, 11, 0x5717be8dbe61567d),
-    (0x530d5e0, 8, 0x8cf4d7d89571d65b),
-    (0x4ffe10, 14, 0x17bd2e99a5abc620),
 ];
 
 fn checksum(bytes: &[u8]) -> u64 {
@@ -46,12 +47,23 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 #[derive(Clone, Copy)]
-struct Services {
+struct Game {
     host: Host,
     base: usize,
 }
 
-impl Services {
+impl Game {
+    fn verified_code(&self, rva: usize, len: usize, expected: u64) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0; len];
+        if rva + len > self.host.title_image_size() as usize
+            || self.bytes(self.base + rva, &mut bytes).is_none()
+            || checksum(&bytes) != expected
+        {
+            return Err(format!("Unsupported radio code at {rva:#x}"));
+        }
+        Ok(bytes)
+    }
+
     fn bytes(&self, address: usize, out: &mut [u8]) -> Option<()> {
         self.host.memory().read(address, out).then_some(())
     }
@@ -92,80 +104,67 @@ impl Services {
 }
 
 pub struct Station {
-    services: Services,
+    game: Game,
     registry: Mutex<Registry>,
 }
 
 impl Station {
-    pub fn new(host: Host) -> Result<Self, String> {
-        Ok(Self {
-            services: Services {
+    pub fn new(host: Host) -> Self {
+        Self {
+            game: Game {
                 host,
                 base: host.title_base(),
             },
-            registry: Mutex::new(Registry::new(host)?),
-        })
+            registry: Mutex::default(),
+        }
     }
 
     pub fn stage(&self) -> Result<(), String> {
-        let s = &self.services;
-        if s.base == 0
-            || s.base
-                .checked_add(s.host.title_image_size() as usize)
-                .is_none()
-        {
+        let game = &self.game;
+        let image_size = game.host.title_image_size() as usize;
+        if game.base == 0 || game.base.checked_add(image_size).is_none() {
             return Err("Missing title image".into());
         }
-        let mut lookup = [0; 5];
-        let mut layout = [0; 7];
         for &(rva, len, expected) in SITES {
-            let mut bytes = vec![0; len];
-            if rva + len > s.host.title_image_size() as usize
-                || s.bytes(s.base + rva, &mut bytes).is_none()
-                || checksum(&bytes) != expected
-            {
-                return Err(format!("Unsupported radio code at {rva:#x}"));
-            }
-            match rva {
-                0x4ffe10 => lookup.copy_from_slice(&bytes[..5]),
-                0x530d5e0 => layout.copy_from_slice(&bytes[..7]),
-                _ => (),
-            }
+            game.verified_code(rva, len, expected)?;
         }
-        let hooks = s.host.hooks();
-        // Both verified prefixes cover whole position-independent instructions.
+        let layout = game.verified_code(WHEEL_LAYOUT, 8, 0x8cf4d7d89571d65b)?;
+        let lookup = game.verified_code(LABEL_LOOKUP, 14, 0x17bd2e99a5abc620)?;
+
+        // SAFETY: Both verified prefixes cover whole position-independent instructions.
         // Callbacks and the gate are static. LIVE synchronizes them with shutdown.
-        let staged = unsafe {
+        let hooks = game.host.hooks();
+        let stage = |rva, prefix: &[u8], before, after| unsafe {
             hooks.stage_entry(
-                s.base + 0x4ffe10,
-                &lookup,
-                Some(label::before),
-                Some(label::after),
-                0,
-                Some(&HOOK_GATE),
-            ) && hooks.stage_entry(
-                s.base + 0x530d5e0,
-                &layout,
-                Some(wheel::before_layout),
-                Some(wheel::after_layout),
+                game.base + rva,
+                prefix,
+                Some(before),
+                Some(after),
                 0,
                 Some(&HOOK_GATE),
             )
         };
-        if !staged {
+        if !stage(LABEL_LOOKUP, &lookup[..5], label::before, label::after)
+            || !stage(
+                WHEEL_LAYOUT,
+                &layout[..7],
+                wheel::before_layout,
+                wheel::after_layout,
+            )
+        {
             return Err("Could not stage station label and layout callbacks".into());
         }
-        *LIVE.write().map_err(|_| "Station callbacks unavailable")? = Some(*s);
-        if !speakers::stage(s) {
-            s.host
+        *LIVE.write().map_err(|_| "Station callbacks unavailable")? = Some(*game);
+        if !speakers::stage(game) {
+            game.host
                 .log(LogLevel::Warn, "World radio detection unavailable");
         }
         Ok(())
     }
 
-    pub fn active(&self) -> bool {
-        let s = &self.services;
-        if !s.host.natives().on_script_thread() {
+    pub fn ensure_registered(&self, receiver: &Receiver) -> bool {
+        let game = &self.game;
+        if !game.host.natives().on_script_thread() {
             return false;
         }
         let Ok(mut registry) = self.registry.lock() else {
@@ -174,21 +173,19 @@ impl Station {
         if registry.stopped {
             return false;
         }
-        match registry.register(s) {
+        match registry.register(game, receiver) {
             Ok(ready) => ready,
             Err(e) => {
                 HOOK_GATE.store(0, Ordering::Release);
                 registry.stopped = true;
-                s.host.log(LogLevel::Error, e);
+                game.host.log(LogLevel::Error, e);
                 false
             }
         }
     }
 
     pub fn wheel_open(&self) -> bool {
-        self.services
-            .call(0x12ac20, &[])
-            .is_some_and(|v| v as u8 != 0)
+        self.game.call(0x12ac20, &[]).is_some_and(|v| v as u8 != 0)
     }
 }
 
@@ -200,6 +197,6 @@ impl Drop for Station {
         self.registry
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .restore(&self.services);
+            .restore(&self.game);
     }
 }

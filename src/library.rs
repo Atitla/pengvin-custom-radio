@@ -36,6 +36,10 @@ impl Stamp {
 
 pub type Library = BTreeMap<PathBuf, Stamp>;
 
+pub fn retain_unchanged(files: &mut Library, current: &Library) {
+    files.retain(|path, stamp| current.get(path) == Some(stamp));
+}
+
 // Keep songs outside the replaceable package, visible beside it in the Mods folder.
 pub fn music_folder(package: &Path) -> Result<PathBuf, String> {
     let choice = package.join("music-folder.txt");
@@ -64,13 +68,12 @@ pub fn music_folder(package: &Path) -> Result<PathBuf, String> {
 }
 
 fn supported(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "mp3" | "flac" | "wav" | "ogg" | "oga" | "m4a" | "aac"
-    )
+    const EXTENSIONS: [&str; 7] = ["mp3", "flac", "wav", "ogg", "oga", "m4a", "aac"];
+    path.extension().is_some_and(|ext| {
+        EXTENSIONS
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    })
 }
 
 fn scan(root: &Path) -> std::io::Result<Library> {
@@ -115,12 +118,8 @@ impl Watcher {
             return None;
         }
         // Wait for two matching scans before opening a file still being copied.
-        let ready: Library = current
-            .iter()
-            .filter(|(path, stamp)| self.previous.get(*path) == Some(*stamp))
-            .map(|(path, stamp)| (path.clone(), *stamp))
-            .collect();
-        self.previous = current;
+        retain_unchanged(&mut self.previous, &current);
+        let ready = std::mem::replace(&mut self.previous, current);
         if ready == self.published {
             return None;
         }
@@ -131,25 +130,17 @@ impl Watcher {
 
 pub fn watch(root: PathBuf, events: Sender<Event>, stop: Receiver<()>) {
     let mut watcher = Watcher::default();
-    let mut failed = false;
+    let mut last_scan_failed = false;
     loop {
-        let files = match scan(&root) {
-            Ok(files) => {
-                failed = false;
-                files
-            }
-            Err(err) => {
-                if !failed {
-                    let _ = events.send(Event::Warning(format!(
-                        "Cannot read {}: {err}",
-                        root.display()
-                    )));
-                }
-                failed = true;
-                Library::new()
-            }
-        };
-        if let Some(files) = watcher.update(files)
+        let scan_result = scan(&root);
+        if let Err(error) = &scan_result
+            && !last_scan_failed
+        {
+            let warning = format!("Cannot read {}: {error}", root.display());
+            let _ = events.send(Event::Warning(warning));
+        }
+        last_scan_failed = scan_result.is_err();
+        if let Some(files) = watcher.update(scan_result.unwrap_or_default())
             && events.send(Event::Library(files)).is_err()
         {
             break;
@@ -163,6 +154,19 @@ pub fn watch(root: PathBuf, events: Sender<Event>, stop: Receiver<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_one_file_keeps_other_stable_tracks_playable() {
+        let mut watcher = Watcher::default();
+        let stable = Library::from([("a".into(), Stamp::fixture(1))]);
+        let mut scan = stable.clone();
+        scan.insert("b".into(), Stamp::fixture(2));
+        assert_eq!(watcher.update(scan.clone()), None);
+        assert_eq!(watcher.update(scan.clone()), Some(scan.clone()));
+        scan.insert("b".into(), Stamp::fixture(3));
+        assert_eq!(watcher.update(scan.clone()), Some(stable));
+        assert_eq!(watcher.update(scan.clone()), Some(scan));
+    }
 
     #[test]
     fn watches_copies_replacements_and_removals_without_symlink_loops() {

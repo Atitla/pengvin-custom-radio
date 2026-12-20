@@ -27,14 +27,6 @@ struct Hotkey {
 }
 
 impl Hotkey {
-    fn new(host: Host, id: ActionId, label: &'static str) -> Self {
-        Self {
-            id,
-            label,
-            binding: host.actions_ext().get_binding(id),
-        }
-    }
-
     fn notify_change(&mut self, host: Host) {
         let actions = host.actions_ext();
         let Some(current) = actions.get_binding(self.id) else {
@@ -53,18 +45,18 @@ impl Hotkey {
 
 impl Settings {
     pub fn register(host: Host, radio: &Radio) -> Result<Self, String> {
-        let cfg = host.config();
-        let enabled = cfg
-            .register_bool(
-                "enabled",
-                "Play local music",
-                "Play when tuned to Custom Radio.",
-                true,
-                None,
-                0,
-            )
-            .ok_or("Could not register playback setting")?;
-        let volume = cfg
+        let config = host.config();
+        let toggle = |key, label, description| {
+            config
+                .register_bool(key, label, description, true, None, 0)
+                .ok_or_else(|| format!("Could not register {key}"))
+        };
+        let enabled = toggle(
+            "enabled",
+            "Play local music",
+            "Play when tuned to Custom Radio.",
+        )?;
+        let volume = config
             .register_int(
                 "volume",
                 "Music volume",
@@ -77,55 +69,44 @@ impl Settings {
                 0,
             )
             .ok_or("Could not register volume")?;
-        let notifications = cfg
-            .register_bool(
-                "gameplay_notifications",
-                "Gameplay notifications",
-                "Show song and empty-folder notifications. Settings confirmations always appear.",
-                true,
-                None,
-                0,
-            )
-            .ok_or("Could not register gameplay notifications")?;
-        let shortcuts = cfg
-            .register_bool(
-                "dpad_shortcuts",
-                "D-pad Left shortcuts",
-                concat!(
-                    "Hold D-pad Left and tap X for previous or B for next. ",
-                    "Hold RT to fast-forward or LT to rewind (2–10×)."
-                ),
-                true,
-                None,
-                0,
-            )
-            .ok_or("Could not register controller setting")?;
+        let notifications = toggle(
+            "gameplay_notifications",
+            "Gameplay notifications",
+            "Show song and empty-folder notifications. Settings confirmations always appear.",
+        )?;
+        let shortcuts = toggle(
+            "dpad_shortcuts",
+            "D-pad Left shortcuts",
+            concat!(
+                "Hold D-pad Left and tap X for previous or B for next. ",
+                "Hold RT to fast-forward or LT to rewind (2–10×)."
+            ),
+        )?;
 
         // The SDK pins Radio before calling register, so the callbacks can
         // borrow its sender until shutdown.
         let user = std::ptr::from_ref(radio) as usize;
-        let next = host
-            .actions()
-            .action("next_track", "Next song")
-            .default_key(KeyChord::new(VK_RIGHT, MOD_CTRL))
-            .default_pad(PadChord::UNBOUND)
-            .on_trigger(next_song, user)
-            .ok_or("Could not register next song")?;
-        let previous = host
-            .actions()
-            .action("previous_track", "Previous song")
-            .default_key(KeyChord::new(VK_LEFT, MOD_CTRL))
-            .default_pad(PadChord::UNBOUND)
-            .on_trigger(previous_song, user)
-            .ok_or("Could not register previous song")?;
+        let hotkey = |name, label, key, callback| -> Result<Hotkey, String> {
+            let id = host
+                .actions()
+                .action(name, label)
+                .default_key(KeyChord::new(key, MOD_CTRL))
+                .on_trigger(callback, user)
+                .ok_or_else(|| format!("Could not register {name}"))?;
+            Ok(Hotkey {
+                id,
+                label,
+                binding: host.actions_ext().get_binding(id),
+            })
+        };
         Ok(Self {
             enabled,
             volume,
             notifications,
             shortcuts,
             hotkeys: Mutex::new([
-                Hotkey::new(host, next, "Next song"),
-                Hotkey::new(host, previous, "Previous song"),
+                hotkey("next_track", "Next song", VK_RIGHT, next_song)?,
+                hotkey("previous_track", "Previous song", VK_LEFT, previous_song)?,
             ]),
         })
     }
@@ -142,12 +123,12 @@ impl Settings {
 #[derive(Default)]
 pub struct Controls {
     last_enabled: Option<Instant>,
-    pads: [Buttons; 8], // PengVIn MAX_PAD_SLOTS
+    pads: [PadState; 8], // PengVIn MAX_PAD_SLOTS
 }
 
 #[derive(Default)]
-struct Buttons {
-    last: u32,
+struct PadState {
+    previous_buttons: u32,
     consumed: u32,
     left: Trigger,
     right: Trigger,
@@ -176,12 +157,12 @@ impl Trigger {
     }
 }
 
-impl Buttons {
+impl PadState {
     // PengVIn sorts PadChord buttons face-first. Require Left on the prior sample instead.
     fn sample(&mut self, pad: &mut Pad, active: bool) -> Option<Event> {
         let down = pad.buttons;
-        let last = std::mem::replace(&mut self.last, down);
-        let armed = active && down & last & PAD_DPAD_LEFT != 0;
+        let previous = std::mem::replace(&mut self.previous_buttons, down);
+        let armed = active && down & previous & PAD_DPAD_LEFT != 0;
         let left = self.left.sample(&mut pad.left_trigger, armed);
         let right = self.right.sample(&mut pad.right_trigger, armed);
         self.speed = match (left, right) {
@@ -194,7 +175,7 @@ impl Buttons {
         if !armed {
             return None;
         }
-        let pressed = down & !last & (PAD_X | PAD_B);
+        let pressed = down & !previous & (PAD_X | PAD_B);
         self.consumed |= pressed;
         match pressed {
             PAD_X => Some(Event::Previous),
@@ -227,11 +208,11 @@ impl Controls {
         let active = self
             .last_enabled
             .is_some_and(|t| t.elapsed() < TICK_TIMEOUT);
-        let Some(buttons) = self.pads.get_mut(slot as usize) else {
+        let Some(state) = self.pads.get_mut(slot as usize) else {
             return (0, None);
         };
-        let event = buttons.sample(pad, active);
-        (buttons.consumed, event)
+        let event = state.sample(pad, active);
+        (state.consumed, event)
     }
 }
 
@@ -255,43 +236,38 @@ unsafe fn change_song(user: usize, event: Event) {
 mod tests {
     use super::*;
 
+    fn pad_with(buttons: u32) -> Pad {
+        Pad {
+            buttons,
+            ..Pad::default()
+        }
+    }
+
     #[test]
     fn shortcut_requires_left_first_and_fires_once_per_tap() {
-        let mut buttons = Buttons::default();
-        let mut chord = Pad {
-            buttons: PAD_DPAD_LEFT | PAD_X,
-            ..Pad::default()
-        };
-        let mut left = Pad {
-            buttons: PAD_DPAD_LEFT,
-            ..Pad::default()
-        };
-        assert!(buttons.sample(&mut chord, true).is_none());
-        assert_eq!(buttons.consumed, 0);
-        buttons.sample(&mut left, true);
+        let mut state = PadState::default();
+        let mut chord = pad_with(PAD_DPAD_LEFT | PAD_X);
+        let mut left = pad_with(PAD_DPAD_LEFT);
+        assert!(state.sample(&mut chord, true).is_none());
+        assert_eq!(state.consumed, 0);
+        state.sample(&mut left, true);
         assert!(matches!(
-            buttons.sample(&mut chord, true),
+            state.sample(&mut chord, true),
             Some(Event::Previous)
         ));
-        assert!(buttons.sample(&mut chord, true).is_none());
-        assert_eq!(buttons.consumed, PAD_X);
-        buttons.sample(&mut left, true);
-        assert_eq!(buttons.consumed, 0);
+        assert!(state.sample(&mut chord, true).is_none());
+        assert_eq!(state.consumed, PAD_X);
+        state.sample(&mut left, true);
+        assert_eq!(state.consumed, 0);
         chord.buttons = PAD_DPAD_LEFT | PAD_B;
-        assert!(matches!(
-            buttons.sample(&mut chord, true),
-            Some(Event::Next)
-        ));
+        assert!(matches!(state.sample(&mut chord, true), Some(Event::Next)));
     }
 
     #[test]
     fn pads_are_independent_and_stale_ticks_disable_shortcuts() {
         let mut controls = Controls::default();
         controls.tick(true, Instant::now());
-        let mut pad = Pad {
-            buttons: PAD_DPAD_LEFT,
-            ..Pad::default()
-        };
+        let mut pad = pad_with(PAD_DPAD_LEFT);
         controls.sample(0, &mut pad);
         pad.buttons |= PAD_B;
         assert!(controls.sample(1, &mut pad).1.is_none());

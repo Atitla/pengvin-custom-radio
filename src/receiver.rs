@@ -20,10 +20,11 @@ pub struct Receiver {
     player: u64,
     vehicle: u64,
     seated: u64,
-    radio: u64,
+    vehicle_has_radio: u64,
     retuning: u64,
     station: u64,
-    index: u64,
+    station_index: u64,
+    unlocked_count: u64,
     local_power: u64,
     entity_power: u64,
     player_station: u64,
@@ -75,8 +76,9 @@ impl State {
         }
     }
 
-    pub fn selected(self) -> bool {
+    pub fn is_custom_station(self) -> bool {
         match self {
+            // Off can retain the custom index. Vehicle power decides, even if local power is off.
             Self::Car {
                 has_radio: true,
                 retuning: false,
@@ -85,8 +87,7 @@ impl State {
                 car_on: true,
                 ..
             } => index == STOCK_UNLOCKED as u32,
-            // Each power flag belongs to its own station query. The player's
-            // remembered vehicle index is irrelevant to a personal receiver.
+            // Each power flag belongs to its own station query.
             Self::Personal {
                 local_on,
                 player_station,
@@ -115,10 +116,11 @@ impl Receiver {
             player: find("PLAYER::PLAYER_PED_ID")?,
             vehicle: find("PED::GET_VEHICLE_PED_IS_USING")?,
             seated: find("PED::IS_PED_SITTING_IN_ANY_VEHICLE")?,
-            radio: find("AUDIO::DOES_PLAYER_VEH_HAVE_RADIO")?,
+            vehicle_has_radio: find("AUDIO::DOES_PLAYER_VEH_HAVE_RADIO")?,
             retuning: find("AUDIO::IS_RADIO_RETUNING")?,
             station: find("AUDIO::GET_RADIO_STATION_NAME")?,
-            index: find("AUDIO::GET_PLAYER_RADIO_STATION_INDEX")?,
+            unlocked_count: find("AUDIO::GET_NUM_UNLOCKED_RADIO_STATIONS")?,
+            station_index: find("AUDIO::GET_PLAYER_RADIO_STATION_INDEX")?,
             local_power: find("AUDIO::_GET_LOCAL_PLAYER_RADIO_IS_ON")?,
             entity_power: find("AUDIO::_GET_ENTITY_RADIO_IS_ON")?,
             player_station: find("AUDIO::_GET_PLAYER_RADIO_STATION_HASH")?,
@@ -136,12 +138,24 @@ impl Receiver {
         self.read().unwrap_or_else(State::Failed)
     }
 
-    // SAFETY: Only read() and its helpers invoke natives, after checking the
-    // script thread. These scalar queries take no arguments and return one cell.
+    // Both registration and playback check the script thread before querying the title.
+    pub fn unlocked_count(&self) -> Result<u32, &'static str> {
+        self.scalar(self.unlocked_count, "Station count unavailable")
+    }
+
+    pub fn station_index(&self) -> Result<u32, &'static str> {
+        self.scalar(self.station_index, "radio index unavailable")
+    }
+
+    // SAFETY: These scalar queries take no arguments and return one cell.
     fn scalar(&self, id: u64, name: &'static str) -> Result<u32, &'static str> {
         unsafe { self.api.call::<1>(id, &[]) }
             .map(|[v]| v as u32)
             .ok_or(name)
+    }
+
+    fn flag(&self, id: u64, name: &'static str) -> Result<bool, &'static str> {
+        Ok(self.scalar(id, name)? as u8 != 0)
     }
 
     // Entity handles occupy two cells. Pass false for optional third arguments.
@@ -196,11 +210,11 @@ impl Receiver {
             return Err("script thread");
         }
         // Pause menus can keep rendering with a positive frame time.
-        if self.scalar(self.paused, "pause state")? as u8 != 0 {
+        if self.flag(self.paused, "pause state")? {
             return Ok(State::Paused);
         }
-        let dt = f32::from_bits(self.scalar(self.frame_time, "frame time")?);
-        if !dt.is_finite() || dt <= 0.0 {
+        let frame_time = f32::from_bits(self.scalar(self.frame_time, "frame time")?);
+        if !frame_time.is_finite() || frame_time <= 0.0 {
             return Ok(State::Paused);
         }
         // SAFETY: PLAYER_PED_ID returns a two-cell handle, which the seated query takes intact.
@@ -209,7 +223,7 @@ impl Receiver {
             return Ok(State::WaitingForPlayer);
         }
         let [seated] = unsafe { self.api.call::<1>(self.seated, &ped) }.ok_or("seated")?;
-        if seated as u8 != 0 && self.scalar(self.radio, "vehicle radio")? as u8 != 0 {
+        if seated as u8 != 0 && self.flag(self.vehicle_has_radio, "vehicle radio")? {
             self.vehicle_state(ped)
         } else {
             // A bicycle has no receiver of its own.
@@ -218,15 +232,15 @@ impl Receiver {
     }
 
     fn personal_or_speaker(&self, ped: Entity) -> Result<State, &'static str> {
-        let retuning = self.scalar(self.retuning, "retuning")? as u8 != 0;
+        let retuning = self.flag(self.retuning, "retuning")?;
         let personal = State::Personal {
             retuning,
-            local_on: self.scalar(self.local_power, "local power")? as u8 != 0,
+            local_on: self.flag(self.local_power, "local power")?,
             player_station: self.scalar(self.player_station, "player station")?,
             ped_on: self.powered(ped).ok_or("headphone power")?,
             ped_station: self.station_of(ped).ok_or("headphone station")?,
         };
-        if retuning || personal.selected() {
+        if retuning || personal.is_custom_station() {
             return Ok(personal);
         }
         Ok(self.speaker_level(ped).map_or(personal, State::Speaker))
@@ -239,8 +253,7 @@ impl Receiver {
             return Err("empty seated vehicle");
         }
         let car_on = self.powered(vehicle).ok_or("car power")?;
-        let index = self.scalar(self.index, "index")?;
-        // Off can retain the custom station's index. Always check vehicle power too.
+        let index = self.station_index()?;
         let station = if index <= STOCK_UNLOCKED as u32 {
             // SAFETY: The station query takes one valid index and returns a key.
             unsafe { self.api.call::<1>(self.station, &[u64::from(index)]) }
@@ -250,10 +263,10 @@ impl Receiver {
         };
         Ok(State::Car {
             has_radio: true,
-            retuning: self.scalar(self.retuning, "retuning")? as u8 != 0,
+            retuning: self.flag(self.retuning, "retuning")?,
             station,
             index,
-            local_on: self.scalar(self.local_power, "local power")? as u8 != 0,
+            local_on: self.flag(self.local_power, "local power")?,
             car_on,
         })
     }
@@ -280,47 +293,37 @@ mod tests {
                 ped_station: 123,
                 retuning,
             }
-            .selected()
+            .is_custom_station()
         };
         assert!(selected(true, false, false));
         assert!(!selected(false, true, false));
         assert!(!selected(true, true, true));
     }
 
+    fn car_plays(station: u32, index: u32, car_on: bool) -> bool {
+        State::Car {
+            station,
+            index,
+            car_on,
+            retuning: false,
+            has_radio: true,
+            local_on: false,
+        }
+        .is_custom_station()
+    }
+
     #[test]
     fn only_a_powered_custom_receiver_can_play() {
-        let selected = |station, index, car_on| {
-            State::Car {
-                station,
-                index,
-                car_on,
-                retuning: false,
-                has_radio: true,
-                local_on: false,
-            }
-            .selected()
-        };
-        let key = STATION_KEY;
-        assert!(selected(key, 22, true));
-        assert!(!selected(key, 22, false));
-        assert!(!selected(123, 22, true));
-        assert!(!selected(key, 10, true));
-        assert!(!selected(0x077e9145, 255, false));
+        assert!(car_plays(STATION_KEY, 22, true));
+        assert!(!car_plays(STATION_KEY, 22, false));
+        assert!(!car_plays(123, 22, true));
+        assert!(!car_plays(STATION_KEY, 10, true));
+        assert!(!car_plays(0x077e9145, 255, false));
     }
 
     #[test]
     fn observed_car_retains_station_and_local_flag_through_power_cycle() {
-        let states = [false, true, false].map(|car_on| {
-            State::Car {
-                has_radio: true,
-                retuning: false,
-                station: 4_013_016_036,
-                index: 10,
-                local_on: false,
-                car_on,
-            }
-            .selected()
-        });
+        let states = [false, true, false].map(|power| car_plays(4_013_016_036, 10, power));
         assert_eq!(states, [false, false, false]);
     }
 

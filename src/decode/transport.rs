@@ -28,14 +28,18 @@ impl Transport {
         }
     }
 
-    pub(super) fn position(&self, queued: usize) -> f64 {
+    pub(super) fn audible_frame(&self, queued: usize) -> f64 {
         (self.cursor - queued as f64 * self.speed).max(0.0)
     }
 
     // The host discards its queue at the same time. Resume at the audible frame.
     pub(super) fn change_speed(&mut self, speed: f64, queued: usize) {
-        self.cursor = self.position(queued).round();
+        self.cursor = self.audible_frame(queued).round();
         self.speed = speed;
+        self.clear_output();
+    }
+
+    fn clear_output(&mut self) {
         self.output.clear();
         self.offset = 0;
     }
@@ -44,13 +48,14 @@ impl Transport {
         &self.output[self.offset..]
     }
 
-    pub(super) fn advance(&mut self, samples: usize) {
-        let before = self.offset / 2;
-        self.offset += samples;
-        self.cursor += (self.offset / 2 - before) as f64 * self.speed;
+    pub(super) fn advance(&mut self, written_samples: usize) {
+        // A partial write can split a stereo pair. Count only complete frames.
+        let previous_frames = self.offset / 2;
+        self.offset += written_samples;
+        self.cursor += (self.offset / 2 - previous_frames) as f64 * self.speed;
     }
 
-    pub(super) fn required(&self) -> Range<usize> {
+    pub(super) fn required_frames(&self) -> Range<usize> {
         let end = self.cursor + OUTPUT_FRAMES as f64 * self.speed;
         self.cursor.min(end).floor() as usize..self.cursor.max(end).ceil() as usize
     }
@@ -64,7 +69,7 @@ impl Transport {
         self.start = start;
     }
 
-    pub(super) fn end(&self) -> usize {
+    pub(super) fn window_end(&self) -> usize {
         self.start + self.frames.len()
     }
 
@@ -77,8 +82,7 @@ impl Transport {
     }
 
     pub(super) fn render(&mut self) -> bool {
-        self.output.clear();
-        self.offset = 0;
+        self.clear_output();
         if self.speed == 1.0 {
             let start = (self.cursor as usize - self.start).min(self.frames.len());
             let end = (start + OUTPUT_FRAMES).min(self.frames.len());
@@ -88,13 +92,13 @@ impl Transport {
 
         // The last fast-forward step may have covered less than a full interval.
         if self.speed < 0.0 {
-            self.cursor = self.cursor.min(self.end() as f64);
+            self.cursor = self.cursor.min(self.window_end() as f64);
         }
         let mut pos = self.cursor;
         for _ in 0..OUTPUT_FRAMES {
             let next = pos + self.speed;
             let from = pos.min(next).max(0.0);
-            let to = pos.max(next).min(self.end() as f64);
+            let to = pos.max(next).min(self.window_end() as f64);
             if from >= to {
                 break;
             }
@@ -103,9 +107,9 @@ impl Transport {
             let mut frame = [0.0; 2];
             for i in from as usize..to.ceil() as usize {
                 let weight = (to.min((i + 1) as f64) - from.max(i as f64)) as f32;
-                let [l, r] = self.frames[i - self.start];
-                frame[0] += l * weight;
-                frame[1] += r * weight;
+                let [left, right] = self.frames[i - self.start];
+                frame[0] += left * weight;
+                frame[1] += right * weight;
             }
             self.output.extend(frame.map(|s| s / (to - from) as f32));
             pos = next;
@@ -133,7 +137,7 @@ mod tests {
         assert!(audio.render());
         assert_eq!(&audio.samples()[..4], &[0.5, -0.5, 2.5, -2.5]);
         audio.advance(5);
-        assert_eq!(audio.position(0), 4.0);
+        assert_eq!(audio.audible_frame(0), 4.0);
         assert_eq!(audio.samples()[0], -4.5);
         audio.advance(15);
         audio.change_speed(-2.0, 4); // 20 submitted - 8 queued = 12 heard.
@@ -170,7 +174,7 @@ mod tests {
         assert_eq!(audio.samples().len(), 20);
         audio.advance(20);
         assert!(!audio.render());
-        assert_eq!(audio.position(0), 0.);
+        assert_eq!(audio.audible_frame(0), 0.);
         audio.change_speed(1., 0);
         assert!(audio.render());
         assert_eq!(audio.samples()[0], 0.);

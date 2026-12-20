@@ -21,7 +21,7 @@ use pengvin_mod::input::Pad;
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
 use controls::{Controls, Settings};
-use player::Event;
+use player::{Event, Tick};
 use receiver::Receiver;
 
 struct Radio {
@@ -65,11 +65,11 @@ impl NativeMod for Radio {
                 root.display()
             ),
         );
-        let (events, rx) = mpsc::channel();
+        let (events, inbox) = mpsc::channel();
         let (stop_scan, stop) = mpsc::channel();
         let mut radio = Self {
             host,
-            station: station::Station::new(host)?,
+            station: station::Station::new(host),
             receiver,
             settings: OnceLock::new(),
             controls: Mutex::default(),
@@ -77,11 +77,11 @@ impl NativeMod for Radio {
             stop_scan,
             workers: vec![],
         };
-        let tx = radio.events.clone();
+        let updates = radio.events.clone();
         let (covers, requests) = mpsc::channel();
 
-        radio.spawn("music-folder", move || library::watch(root, tx, stop))?;
-        radio.spawn("custom-radio", move || player::run(host, rx, covers))?;
+        radio.spawn("music-folder", move || library::watch(root, updates, stop))?;
+        radio.spawn("custom-radio", move || player::run(host, inbox, covers))?;
         radio.spawn("radio-cover", move || artwork::run(host, requests))?;
         Ok(radio)
     }
@@ -121,7 +121,7 @@ impl NativeMod for Radio {
             return;
         };
         let config = self.host.config();
-        let active = ready && self.station.active();
+        let active = ready && self.station.ensure_registered(&self.receiver);
         let state = if !config.get_bool(settings.enabled) {
             receiver::State::Disabled
         } else if !active {
@@ -130,20 +130,20 @@ impl NativeMod for Radio {
             self.receiver.sample()
         };
         station::wheel::report(self.host);
-        station::wheel::set_open(active && state.can_show_wheel() && self.station.wheel_open());
+        station::wheel::set_open(state.can_show_wheel() && self.station.wheel_open());
         let time = Instant::now();
-        let shortcuts = state.selected() && config.get_bool(settings.shortcuts);
+        let shortcuts = state.is_custom_station() && config.get_bool(settings.shortcuts);
         let speed = self
             .controls
             .lock()
             .map_or(1.0, |mut controls| controls.tick(shortcuts, time));
-        let _ = self.events.send(Event::Tick {
+        let _ = self.events.send(Event::Tick(Tick {
             time,
             state,
             speed,
             volume: config.get_int(settings.volume),
             notifications: config.get_bool(settings.notifications),
-        });
+        }));
     }
 }
 

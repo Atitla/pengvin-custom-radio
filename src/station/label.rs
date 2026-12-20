@@ -5,7 +5,7 @@ use std::{cell::RefCell, sync::OnceLock};
 
 use pengvin_mod::hooks::Regs;
 
-use super::{LIVE, STATION_KEY, Services, WKTT_KEY, checksum};
+use super::{Game, LIVE, STATION_KEY, WKTT_KEY, checksum};
 
 // Pair nested lookups on each caller thread. Only the matching return gets our label.
 thread_local! {
@@ -38,33 +38,48 @@ pub(super) unsafe extern "C" fn after(_: usize, regs: *mut Regs) {
             return;
         }
         let Ok(live) = LIVE.try_read() else { return };
-        let Some(s) = live.as_ref() else { return };
+        let Some(game) = live.as_ref() else { return };
         let regs = unsafe { &mut *regs };
-        if let Some(label) = label(s, regs.rax as usize) {
+        if let Some(label) = label(game, regs.rax as usize) {
             regs.rax = label as *const Text as u64;
         }
     });
 }
 
-fn label(s: &Services, object: usize) -> Option<&'static Text> {
+fn label(game: &Game, object: usize) -> Option<&'static Text> {
     if let Some(label) = LABEL.get() {
         return Some(label);
     }
-    let value = make_label(s, object)?;
+    let value = make_label(game, object)?;
     Some(LABEL.get_or_init(|| value))
 }
 
-fn make_label(s: &Services, object: usize) -> Option<Text> {
-    let vtable = s.ptr(object)?;
-    let end = s.base.checked_add(s.host.title_image_size() as usize)?;
-    if !(s.base..end.checked_sub(16)?).contains(&vtable) {
+// Limit both encodings to 128 code units and stop at the first NUL.
+fn read_name<T: Copy + Into<u16>>(read_unit: impl Fn(usize) -> Option<T>) -> Option<Vec<T>> {
+    let mut name = Vec::new();
+    for index in 0..128 {
+        let unit = read_unit(index)?;
+        if unit.into() == 0 {
+            break;
+        }
+        name.push(unit);
+    }
+    Some(name)
+}
+
+fn make_label(game: &Game, object: usize) -> Option<Text> {
+    let vtable = game.ptr(object)?;
+    let end = game
+        .base
+        .checked_add(game.host.title_image_size() as usize)?;
+    if !(game.base..end.checked_sub(16)?).contains(&vtable) {
         return None;
     }
-    let getter = s.ptr(vtable + 8)?;
-    if !(s.base..end).contains(&getter) {
+    let getter = game.ptr(vtable + 8)?;
+    if !(game.base..end).contains(&getter) {
         return None;
     }
-    let text = s.ptr(object + 8)?;
+    let text = game.ptr(object + 8)?;
 
     // Check full localized name fingerprints. The second byte alone is
     // ambiguous for CJK text. Don't package localized strings from the title.
@@ -76,25 +91,11 @@ fn make_label(s: &Services, object: usize) -> Option<Text> {
         0x241321bbfc78bc1b,
         0x670dfc8e28b73087,
     ];
-    let mut utf8 = Vec::new();
-    for i in 0..128 {
-        let b = s.u8(text + i)?;
-        if b == 0 {
-            break;
-        }
-        utf8.push(b);
-    }
+    let utf8 = read_name(|i| game.u8(text + i))?;
     let text = if NAMES.contains(&checksum(&utf8)) {
         UTF8.as_ptr() as usize
     } else {
-        let mut utf16 = Vec::new();
-        for i in 0..128 {
-            let word = s.u16(text + i * 2)?;
-            if word == 0 {
-                break;
-            }
-            utf16.push(word);
-        }
+        let utf16 = read_name(|i| game.u16(text + i * 2))?;
         let decoded = String::from_utf16(&utf16).ok()?;
         if !NAMES.contains(&checksum(decoded.as_bytes())) {
             return None;
