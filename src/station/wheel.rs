@@ -32,6 +32,7 @@ struct Tile {
 
 // The 1.0.2.1 carousel has a 1224-unit viewport, 216-unit icons and
 // 248-unit spacing. Work in cell offsets relative to the center of the wheel.
+const SLOT_TOLERANCE: f32 = 0.025;
 const SPACING: f32 = 248. / 216.;
 
 impl Tile {
@@ -70,46 +71,45 @@ struct Tracking {
 
 impl Tracking {
     fn update(&mut self, sample: Sample, now: Instant) {
-        self.destination = self
-            .destination
-            .filter(|tile| now.saturating_duration_since(tile.at) < HANDOFF);
-        match sample {
-            Sample::Hidden => *self = Self::default(),
-            Sample::Rebinding => self.last = self.destination,
-            Sample::Found(tile) => {
-                if let Some(prev) = self.last
-                    && prev.clip == tile.clip
-                    && prev.rect.w == tile.rect.w
-                    && now.saturating_duration_since(prev.at) < HANDOFF
-                {
-                    let delta = tile.offset() - prev.offset();
-                    if delta.abs() > 0.65
-                        && let Some(target) = self.destination
-                        && (tile.offset() - target.offset()).abs() > 0.5
-                    {
-                        self.last = Some(target);
-                        return;
-                    }
-                    if delta.abs() > 0.005 && delta.abs() <= 0.65 {
-                        let next = if delta > 0. {
-                            (tile.offset() - 0.02).ceil()
-                        } else {
-                            (tile.offset() + 0.02).floor()
-                        };
-                        self.destination = Some(tile.at_offset(next));
-                    } else if delta.abs() <= 0.005
-                        && let Some(target) = self.destination.as_mut()
-                    {
-                        // The same real position may last several presents.
-                        // Count the grace interval from the last valid layout.
-                        target.at = tile.at;
-                    }
-                } else {
-                    self.destination = None;
-                }
-                self.last = Some(tile);
+        let recent = |tile: &Tile| now.saturating_duration_since(tile.at) < HANDOFF;
+        self.destination = self.destination.filter(recent);
+        self.last = match sample {
+            Sample::Hidden => {
+                self.destination = None;
+                None
             }
+            Sample::Rebinding => self.destination,
+            Sample::Found(tile) => Some(self.track_scroll(tile, self.last.filter(recent))),
+        };
+    }
+
+    fn track_scroll(&mut self, tile: Tile, previous: Option<Tile>) -> Tile {
+        let Some(previous) = previous.filter(|p| p.clip == tile.clip && p.rect.w == tile.rect.w)
+        else {
+            self.destination = None;
+            return tile;
+        };
+        let offset = tile.offset();
+        let delta = offset - previous.offset();
+        if delta.abs() > 0.65 {
+            // A one-cell jump during rebinding can overshoot the intended slot.
+            if let Some(target) = self.destination
+                && (offset - target.offset()).abs() > 0.5
+            {
+                return target;
+            }
+        } else if delta.abs() > 0.005 {
+            let next_slot = if delta > 0. {
+                (offset - 0.02).ceil()
+            } else {
+                (offset + 0.02).floor()
+            };
+            self.destination = Some(tile.at_offset(next_slot));
+        } else if let Some(target) = &mut self.destination {
+            // Repeated layouts at the same position refresh the grace interval.
+            target.at = tile.at;
         }
+        tile
     }
 }
 
@@ -177,8 +177,8 @@ pub(super) unsafe extern "C" fn after_layout(_: usize, _: *mut Regs) {
             return None;
         }
         let live = LIVE.try_read().ok()?;
-        let s = live.as_ref()?;
-        let found = layout::measure(s, context)?;
+        let game = live.as_ref()?;
+        let found = layout::measure(game, context)?;
         let mut tracking = TRACKING.lock().ok()?;
         if OPEN.load(Ordering::Acquire) {
             tracking.update(found, Instant::now());
@@ -187,7 +187,7 @@ pub(super) unsafe extern "C" fn after_layout(_: usize, _: *mut Regs) {
     });
 }
 
-pub fn draw(o: &Overlay) {
+pub fn draw(overlay: &Overlay) {
     if HOOK_GATE.load(Ordering::Acquire) == 0 || !OPEN.load(Ordering::Acquire) {
         return;
     }
@@ -197,7 +197,7 @@ pub fn draw(o: &Overlay) {
     if !tile.intersects() || tile.at.elapsed() > Duration::from_millis(200) {
         return;
     }
-    render::draw(o, tile);
+    render::draw(overlay, tile);
 }
 
 #[cfg(test)]

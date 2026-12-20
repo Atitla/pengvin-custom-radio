@@ -42,8 +42,9 @@ def generate_tracks(tmp):
     subprocess.run([*ffmpeg, "color=red:size=150x100", "-frames:v", "1", cover], check=True)
 
     for ext in ["wav", "flac", "mp3", "ogg", "m4a", "aac"]:
-        # The WAV lasts long enough to check the progress bar halfway through.
-        duration = 2 if ext == "wav" else 0.25
+        # Check the WAV halfway through and keep the FLAC cover visible across
+        # multiple draws. The mock drains audio faster than real time.
+        duration = {"wav": 2, "flac": 1}.get(ext, 0.25)
         rate = 96000 if ext == "flac" else 44100
         tone = f"sine=frequency=440:sample_rate={rate}:duration={duration}"
         command = [*ffmpeg, tone]

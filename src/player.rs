@@ -58,16 +58,31 @@ fn hud_title_handles_precomposed_and_decomposed_accents() {
     assert_eq!(hud_title("ÉÈ · Don't – 山"), "EE · Don't – 山");
 }
 
+#[derive(Clone, Copy)]
+pub struct Tick {
+    pub time: Instant,
+    pub state: State,
+    pub speed: f64,
+    pub volume: i64,
+    pub notifications: bool,
+}
+
+impl Tick {
+    fn gain(&self) -> f32 {
+        let speed_gain = if self.speed == 1.0 { 1.0 } else { 0.15 };
+        self.volume.clamp(0, 100) as f32 / 100.0 * self.state.gain() * speed_gain
+    }
+
+    fn should_play(&self, now: Instant) -> bool {
+        // Some pause screens suspend ticks entirely.
+        self.state.is_custom_station() && now.duration_since(self.time) < TICK_TIMEOUT
+    }
+}
+
 pub enum Event {
     Library(Library),
     Warning(String),
-    Tick {
-        time: Instant,
-        state: State,
-        speed: f64,
-        volume: i64,
-        notifications: bool,
-    },
+    Tick(Tick),
     Next,
     Previous,
     Stop,
@@ -93,7 +108,7 @@ impl Drop for Playback {
 }
 
 // A malformed file can panic inside a codec. Discard its decoder on either error path.
-fn decode<T>(operation: impl FnOnce() -> Result<T, Error>) -> Result<T, String> {
+fn try_decode<T>(operation: impl FnOnce() -> Result<T, Error>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(operation))
         .map_err(|_| "decoder panic".to_owned())?
         .map_err(|e| e.to_string())
@@ -101,27 +116,28 @@ fn decode<T>(operation: impl FnOnce() -> Result<T, Error>) -> Result<T, String> 
 
 impl Playback {
     /// Returns true only after both the decoder and the host queue have drained.
-    fn pump(&mut self, speed: f64) -> Result<bool, String> {
+    fn fill_queue(&mut self, speed: f64) -> Result<bool, String> {
         const TARGET_FRAMES: usize = RATE as usize / 12;
         const MAX_WRITES: usize = 32;
 
         let audio = self.host.audio();
         if self.song.speed() != speed {
-            let queued = audio.stream_queued(self.handle);
+            let queued_frames = audio.stream_queued(self.handle);
             audio.stream_flush(self.handle);
-            self.song.change_speed(speed, queued);
+            self.song.change_speed(speed, queued_frames);
         }
         for i in 0..MAX_WRITES {
-            let queued = audio.stream_queued(self.handle);
+            let queued_frames = audio.stream_queued(self.handle);
             if i == 0 {
-                wheel::set_progress(Some((self.song.progress(queued), Arc::clone(&self.title))));
+                let progress = self.song.progress(queued_frames);
+                wheel::set_progress(Some((progress, Arc::clone(&self.title))));
             }
-            if queued >= TARGET_FRAMES {
+            if queued_frames >= TARGET_FRAMES {
                 break;
             }
-            if !decode(|| self.song.refill())? {
+            if !try_decode(|| self.song.refill())? {
                 // Hold at the beginning until rewind is released.
-                return Ok(speed > 0.0 && queued == 0);
+                return Ok(speed > 0.0 && queued_frames == 0);
             }
             // The queue counts frames, but writes accept individual interleaved samples.
             let written = audio.stream_write(self.handle, self.song.samples());
@@ -146,72 +162,45 @@ struct Player {
     covers: Sender<Option<PathBuf>>,
     playlist: Playlist,
     playback: Option<Playback>,
-    preview: Option<(PathBuf, Stamp)>,
-    previous: Option<State>,
-    last_selected: Option<Instant>,
+    cover_track: Option<(PathBuf, Stamp)>,
+    last_tick: Option<Tick>,
     playing: bool,
-    speed: f64,
-    gain: f32,
-    notifications: bool,
-    retry: Option<Instant>,
+    retry_at: Option<Instant>,
 }
 
 impl Player {
-    fn event(&mut self, event: Event) {
-        match event {
-            Event::Library(files) => {
-                let count = files.len();
-                if self.playlist.replace(files) {
-                    self.playback = None;
-                }
-                self.update_art();
-                self.host.log(
-                    LogLevel::Info,
-                    &format!("Music folder contains {count} track(s)"),
-                );
-            }
-            Event::Warning(msg) => self.host.log(LogLevel::Warn, &msg),
-            Event::Tick {
-                time,
-                state,
-                speed,
-                volume,
-                notifications,
-            } => {
-                self.speed = speed;
-                self.tick(time, state, volume, notifications);
-            }
-            Event::Next | Event::Previous if self.playing => {
-                self.playlist.backwards = matches!(event, Event::Previous);
-                self.playback = None;
-            }
-            Event::Next | Event::Previous | Event::Stop => (),
+    fn replace_library(&mut self, files: Library) {
+        let count = files.len();
+        if self.playlist.replace(files) {
+            self.playback = None;
         }
+        self.request_cover();
+        self.host.log(
+            LogLevel::Info,
+            &format!("Music folder contains {count} track(s)"),
+        );
     }
 
-    fn tick(&mut self, time: Instant, state: State, volume: i64, notifications: bool) {
-        self.notifications = notifications;
+    fn apply_tick(&mut self, tick: Tick) {
+        let previous = self.last_tick.replace(tick);
+        let last_state = previous.map(|tick| tick.state);
         // Walking past a speaker changes its gain almost every tick.
         let still_on_speaker = matches!(
-            (self.previous, state),
+            (last_state, tick.state),
             (Some(State::Speaker(_)), State::Speaker(_))
         );
-        if self.previous != Some(state) && !still_on_speaker {
+        if last_state != Some(tick.state) && !still_on_speaker {
             self.host.log(
                 LogLevel::Info,
-                &format!("Radio state {state:?}, volume {volume}%"),
+                &format!("Radio state {:?}, volume {}%", tick.state, tick.volume),
             );
         }
-        self.previous = Some(state);
-        self.last_selected = state.selected().then_some(time);
-        let speed_gain = if self.speed == 1.0 { 1.0 } else { 0.15 };
-        let gain = volume.clamp(0, 100) as f32 / 100.0 * state.gain() * speed_gain;
-        if self.gain != gain
-            && let Some(track) = &self.playback
+        let gain = tick.gain();
+        if let Some(track) = &self.playback
+            && previous.as_ref().map(Tick::gain) != Some(gain)
         {
             self.host.audio().stream_set_volume(track.handle, gain);
         }
-        self.gain = gain;
     }
 
     fn reject(&mut self, error: &str) {
@@ -221,45 +210,46 @@ impl Player {
             LogLevel::Warn,
             &format!("Skipping {}: {error}", path.display()),
         );
-        self.update_art();
+        self.request_cover();
     }
 
-    fn update_art(&mut self) {
+    fn request_cover(&mut self) {
         let track = if self.playback.is_some() {
             self.playlist.current()
         } else {
             self.playlist.next()
         };
-        if track == self.preview.as_ref().map(|(path, stamp)| (path, stamp)) {
+        let requested = self.cover_track.as_ref().map(|(path, stamp)| (path, stamp));
+        if track == requested {
             return;
         }
-        self.preview = track.map(|(path, stamp)| (path.clone(), *stamp));
+        self.cover_track = track.map(|(path, stamp)| (path.clone(), *stamp));
         let _ = self.covers.send(track.map(|(path, _)| path.clone()));
     }
 
     fn announce(&self, title: &str) {
-        if self.notifications {
+        if self.last_tick.is_some_and(|tick| tick.notifications) {
             self.host.toast(&format!("Custom Radio · {title}"), 3000);
         }
     }
 
-    fn start(&mut self) {
-        if self.retry.is_some_and(|t| t > Instant::now()) {
+    fn start_track(&mut self, gain: f32) {
+        if self.retry_at.is_some_and(|t| t > Instant::now()) {
             return;
         }
         let Some(path) = self.playlist.advance() else {
             return;
         };
-        let song = match decode(|| Song::open(path)) {
+        let song = match try_decode(|| Song::open(path)) {
             Ok(song) => song,
             Err(error) => return self.reject(&error),
         };
-        let Some(handle) = self.host.audio().stream_open(RATE, 2, self.gain) else {
+        let Some(handle) = self.host.audio().stream_open(RATE, 2, gain) else {
             self.host.log(
                 LogLevel::Warn,
                 "Cannot open PengVIn audio stream, retrying in 5s",
             );
-            self.retry = Some(Instant::now() + Duration::from_secs(5));
+            self.retry_at = Some(Instant::now() + Duration::from_secs(5));
             return;
         };
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -272,39 +262,32 @@ impl Player {
             title: Arc::clone(&title),
             first_write: true,
         });
-        self.retry = None;
+        self.retry_at = None;
         self.host.log(
             LogLevel::Info,
             &format!(
-                "Stream opened, {} Hz / {} channel(s) to {RATE} Hz stereo, gain {:.2}",
+                "Stream opened, {} Hz / {} channel(s) to {RATE} Hz stereo, gain {gain:.2}",
                 spec.rate,
-                spec.channels.count(),
-                self.gain
+                spec.channels.count()
             ),
         );
         // Keep searching backwards through bad files, then resume normal play.
         self.playlist.backwards = false;
-        self.update_art();
+        self.request_cover();
         self.announce(&title);
     }
 
-    fn sync_pause(&mut self) {
-        // Some pause screens suspend ticks entirely.
-        let play = self
-            .last_selected
-            .is_some_and(|t| t.elapsed() < TICK_TIMEOUT);
+    fn set_playing(&mut self, play: bool) {
         if self.playing == play {
             return;
         }
         self.playing = play;
-        self.host.log(
-            LogLevel::Info,
-            if play {
-                "Playback requested"
-            } else {
-                "Playback paused"
-            },
-        );
+        let message = if play {
+            "Playback requested"
+        } else {
+            "Playback paused"
+        };
+        self.host.log(LogLevel::Info, message);
         if let Some(track) = &self.playback {
             self.host.audio().stream_set_paused(track.handle, !play);
             if !play {
@@ -316,18 +299,19 @@ impl Player {
         }
     }
 
-    fn pump(&mut self) {
-        self.sync_pause();
+    fn update_playback(&mut self) {
+        let Some(tick) = self.last_tick else { return };
+        self.set_playing(tick.should_play(Instant::now()));
         if !self.playing {
             return;
         }
         if self.playback.is_none() {
-            self.start();
+            self.start_track(tick.gain());
         }
         let Some(track) = &mut self.playback else {
             return;
         };
-        match track.pump(self.speed) {
+        match track.fill_queue(tick.speed) {
             Ok(true) => self.playback = None,
             Ok(false) => (),
             Err(error) => self.reject(&error),
@@ -341,22 +325,45 @@ pub fn run(host: Host, events: Receiver<Event>, covers: Sender<Option<PathBuf>>)
         covers,
         playlist: Playlist::default(),
         playback: None,
-        preview: None,
-        previous: None,
-        last_selected: None,
+        cover_track: None,
+        last_tick: None,
         playing: false,
-        speed: 1.0,
-        gain: 0.0,
-        notifications: true,
-        retry: None,
+        retry_at: None,
     };
     loop {
         let delay = if player.playing { 5 } else { 100 };
         match events.recv_timeout(Duration::from_millis(delay)) {
             Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(event) => player.event(event),
+            Ok(Event::Library(files)) => player.replace_library(files),
+            Ok(Event::Warning(message)) => host.log(LogLevel::Warn, &message),
+            Ok(Event::Tick(tick)) => player.apply_tick(tick),
+            Ok(event @ (Event::Next | Event::Previous)) => {
+                if player.playing {
+                    player.playlist.backwards = matches!(event, Event::Previous);
+                    player.playback = None;
+                }
+            }
             Err(RecvTimeoutError::Timeout) => (),
         }
-        player.pump();
+        player.update_playback();
     }
+}
+
+#[test]
+fn playback_requires_a_fresh_tick_and_scales_speaker_volume() {
+    let time = Instant::now();
+    let mut tick = Tick {
+        time,
+        state: State::Speaker(50),
+        speed: 1.0,
+        volume: 60,
+        notifications: false,
+    };
+    assert!(tick.should_play(time));
+    assert!(!tick.should_play(time + TICK_TIMEOUT));
+    assert_eq!(tick.gain(), 0.3);
+    tick.speed = -2.0;
+    assert_eq!(tick.gain(), 0.3 * 0.15);
+    tick.state = State::Paused;
+    assert!(!tick.should_play(time));
 }

@@ -28,10 +28,10 @@ pub struct Progress {
 pub struct Song {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
-    id: u32,
+    track_id: u32,
     pub spec: SignalSpec,
     buffer: SampleBuffer<f32>,
-    mix: Option<Converter>,
+    resampler: Option<Converter>,
     stereo: Vec<f32>,
     transport: Transport,
     ended: bool,
@@ -68,7 +68,7 @@ impl Song {
         let track = reader
             .default_track()
             .ok_or(Error::Unsupported("no default track"))?;
-        let id = track.id;
+        let track_id = track.id;
         let duration = track_duration(&track.codec_params);
         let decoder =
             symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
@@ -77,10 +77,10 @@ impl Song {
         let mut song = Self {
             reader,
             decoder,
-            id,
+            track_id,
             spec,
             buffer: SampleBuffer::new(0, spec),
-            mix: None,
+            resampler: None,
             stereo: Vec::new(),
             transport: Transport::new(),
             ended: false,
@@ -110,7 +110,7 @@ impl Song {
 
     pub fn progress(&self, queued_frames: usize) -> Progress {
         Progress {
-            elapsed: self.transport.position(queued_frames) / f64::from(RATE),
+            elapsed: self.transport.audible_frame(queued_frames) / f64::from(RATE),
             duration: self.duration,
         }
     }
@@ -133,15 +133,15 @@ impl Song {
             SeekMode::Accurate,
             SeekTo::TimeStamp {
                 ts,
-                track_id: self.id,
+                track_id: self.track_id,
             },
         )?;
-        let actual =
+        let first_frame =
             (seek.actual_ts.saturating_sub(start) as f64 * frames_per_tick).round() as usize;
-        self.transport.reset_window(actual);
+        self.transport.reset_window(first_frame);
         self.decoder.reset();
-        if self.mix.is_some() {
-            self.mix = Some(Converter::new(self.spec.rate)?);
+        if self.resampler.is_some() {
+            self.resampler = Some(Converter::new(self.spec.rate)?);
         }
         self.ended = false;
         Ok(())
@@ -152,14 +152,14 @@ impl Song {
         if !self.samples().is_empty() {
             return Ok(true);
         }
-        let needed = self.transport.required();
+        let needed = self.transport.required_frames();
         if needed.is_empty() {
             return Ok(false);
         }
         if self.transport.needs_seek(needed.start) {
             self.seek_back(needed.start)?;
         }
-        while self.transport.end() < needed.end && self.decode_chunk()? {
+        while self.transport.window_end() < needed.end && self.decode_chunk()? {
             self.transport.append(&self.stereo);
         }
         if self.transport.needs_seek(needed.start) {
@@ -177,14 +177,14 @@ impl Song {
             let packet = match self.reader.next_packet() {
                 Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
                     self.ended = true;
-                    if let Some(mix) = &mut self.mix {
-                        mix.finish(&mut self.stereo)?;
+                    if let Some(resampler) = &mut self.resampler {
+                        resampler.finish(&mut self.stereo)?;
                     }
                     return Ok(!self.stereo.is_empty());
                 }
                 result => result?,
             };
-            if packet.track_id() != self.id {
+            if packet.track_id() != self.track_id {
                 continue;
             }
             let audio = match self.decoder.decode(&packet) {
@@ -195,18 +195,19 @@ impl Song {
                 continue;
             }
             let spec = *audio.spec();
-            if !(1..=2).contains(&spec.channels.count()) || !(8_000..=192_000).contains(&spec.rate)
-            {
+            let channels = spec.channels.count();
+            if !(1..=2).contains(&channels) || !(8_000..=192_000).contains(&spec.rate) {
                 return Err(Error::Unsupported("expected mono or stereo at 8–192 kHz"));
             }
-            if self.spec.rate != 0 && spec != self.spec {
+            if self.spec.rate == 0 {
+                self.spec = spec;
+                if spec.rate != RATE {
+                    self.resampler = Some(Converter::new(spec.rate)?);
+                }
+            } else if spec != self.spec {
                 return Err(Error::Unsupported("audio format changed mid-track"));
             }
-            if self.spec.rate == 0 && spec.rate != RATE {
-                self.mix = Some(Converter::new(spec.rate)?);
-            }
-            self.spec = spec;
-            if self.buffer.capacity() < audio.frames() * spec.channels.count() {
+            if self.buffer.capacity() < audio.frames() * channels {
                 self.buffer = SampleBuffer::new(audio.capacity() as u64, spec);
             }
             self.buffer.copy_interleaved_ref(audio);
@@ -214,9 +215,8 @@ impl Song {
             if !samples.iter().all(|s| s.is_finite()) {
                 return Err(Error::DecodeError("invalid PCM"));
             }
-            let channels = spec.channels.count();
-            if let Some(mix) = &mut self.mix {
-                mix.push(samples, channels, &mut self.stereo)?;
+            if let Some(resampler) = &mut self.resampler {
+                resampler.push(samples, channels, &mut self.stereo)?;
                 if self.stereo.is_empty() {
                     continue;
                 }
@@ -254,12 +254,12 @@ fn local_file() {
     let mut samples = 0;
     let mut peak = 0.0f32;
     while song.refill().unwrap() {
-        let n = song.samples().len();
-        samples += n;
-        for s in song.samples() {
-            peak = peak.max(s.abs());
+        let chunk = song.samples();
+        samples += chunk.len();
+        for sample in chunk {
+            peak = peak.max(sample.abs());
         }
-        song.advance(n);
+        song.advance(chunk.len());
     }
     eprintln!(
         "Decoded {samples} samples, peak {peak:.3}, input {:?}",
