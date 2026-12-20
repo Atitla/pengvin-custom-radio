@@ -1,11 +1,13 @@
 //! Observe AUDIO::_PUSH_ENTITY_RADIO_OVERRIDE on 1.0.2.1. Only capture
 //! handles here. The script tick checks object type, power and tuning.
-use super::{LIVE, Services, checksum};
-use pengvin_mod::hooks::Regs;
 use std::sync::{
     Mutex,
     atomic::{AtomicU64, Ordering},
 };
+
+use pengvin_mod::hooks::Regs;
+
+use super::{LIVE, Services, checksum};
 
 const OVERRIDE: usize = 0x4bf73e0;
 const LIMIT: usize = 32;
@@ -65,6 +67,7 @@ unsafe extern "C" fn observe(_: usize, regs: *mut Regs) {
     });
 }
 
+// Snapshot at most LIMIT handles. Release the hook's mutex before calling any natives.
 pub(crate) fn handles() -> Vec<[u64; 2]> {
     OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }

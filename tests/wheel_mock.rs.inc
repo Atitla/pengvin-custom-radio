@@ -6,6 +6,8 @@ const MANAGER: usize = BASE + 0x10000;
 const NEW: usize = BASE + 0x51000;
 const CONTEXT: usize = BASE + 0x64000;
 static IMAGE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static LOCKED: AtomicUsize = AtomicUsize::new(0);
+static LOCK_ERRORS: AtomicUsize = AtomicUsize::new(0);
 static FAIL: AtomicUsize = AtomicUsize::new(0);
 static POS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 static LOGO: AtomicUsize = AtomicUsize::new(0);
@@ -37,6 +39,10 @@ unsafe extern "C" fn read_mem(addr: usize, out: *mut u8, len: usize) -> bool {
     true
 }
 unsafe extern "C" fn write_mem(addr: usize, data: *const u8, len: usize) -> bool {
+    if LOCKED.load(SeqCst) != 1 {
+        LOCK_ERRORS.fetch_add(1, SeqCst);
+        return false;
+    }
     if FAIL.compare_exchange(addr, 0, SeqCst, SeqCst).is_ok() {
         return false;
     }
@@ -61,7 +67,13 @@ unsafe extern "C" fn call(
 ) -> bool {
     let a = unsafe { std::slice::from_raw_parts(args, n) };
     let v = match addr - BASE {
-        0x4b40 | 0x4d9dab0 if a == [(BASE + 0xaad44e0) as u64] => 0,
+        0x4b40 | 0x4d9dab0 if a == [(BASE + 0xaad44e0) as u64] => {
+            let acquire = usize::from(addr == BASE + 0x4b40);
+            if LOCKED.swap(acquire, SeqCst) == acquire {
+                LOCK_ERRORS.fetch_add(1, SeqCst);
+            }
+            0
+        }
         0x4f97130 if a == [0x660] => NEW as u64,
         0x1984410 if n == 2 && a[0] == NEW as u64 => {
             let d = unsafe { std::slice::from_raw_parts(a[1] as *const u8, 80) };
@@ -107,7 +119,10 @@ unsafe extern "C" fn stage(
 fn setup() {
     IMAGE.lock().unwrap().resize(0xb06d000, 0);
     include!("checks.rs");
-    put(BASE + 0x4bf73e0, &[0x56,0x48,0x83,0xec,0x40,0x83,0x79,0x10,0]);
+    put(
+        BASE + 0x4bf73e0,
+        &[0x56, 0x48, 0x83, 0xec, 0x40, 0x83, 0x79, 0x10, 0],
+    );
     ptr(BASE + 0xab5cdf8, MANAGER);
     num(MANAGER + 0x840, 141);
     num(MANAGER + 0x964, 22);
@@ -202,18 +217,31 @@ fn check_label() {
 }
 static BAR: Mutex<Vec<(f32, f32, f32)>> = Mutex::new(Vec::new());
 static TIME: Mutex<Option<(String, f32, i32)>> = Mutex::new(None);
-unsafe extern "C" fn measure_time(_: usize, _: Utf8, _: f32, w: *mut f32, h: *mut f32) {
+static TRACK_TITLE: Mutex<Option<(String, f32, f32)>> = Mutex::new(None);
+unsafe extern "C" fn measure_text(_: usize, _: Utf8, _: f32, w: *mut f32, h: *mut f32) {
     unsafe {
         *w = 96.;
         *h = 16.;
     }
 }
-unsafe extern "C" fn draw_time(
-    _: usize, x: f32, _: f32, label: Utf8, _: f32,
-    _: f32, _: f32, _: f32, _: f32, align: i32,
+unsafe extern "C" fn draw_text(
+    _: usize,
+    x: f32,
+    y: f32,
+    label: Utf8,
+    _: f32,
+    _: f32,
+    _: f32,
+    _: f32,
+    _: f32,
+    align: i32,
 ) {
     let text = unsafe { label.text(128) }.unwrap_or_default();
-    *TIME.lock().unwrap() = Some((text.to_owned(), x, align));
+    if align == 1 {
+        *TRACK_TITLE.lock().unwrap() = Some((text.to_owned(), x, y));
+    } else {
+        *TIME.lock().unwrap() = Some((text.to_owned(), x, align));
+    }
 }
 unsafe extern "C" fn rect(
     _: usize,
@@ -278,8 +306,9 @@ fn draw(cb: &ModCallbacks) {
     let mut o = dummy_overlay();
     BAR.lock().unwrap().clear();
     *TIME.lock().unwrap() = None;
-    o.text = draw_time;
-    o.measure = measure_time;
+    *TRACK_TITLE.lock().unwrap() = None;
+    o.text = draw_text;
+    o.measure = measure_text;
     o.rect = rect;
     o.image_load_memory = upload;
     o.image_draw_memory = art;
