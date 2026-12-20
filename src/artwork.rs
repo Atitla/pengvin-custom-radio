@@ -55,20 +55,35 @@ fn cover(path: &Path) -> Option<Vec<u8>> {
 }
 
 pub fn run(host: Host, requests: Receiver<Option<PathBuf>>) {
-    while let Ok(mut path) = requests.recv() {
-        // Drop queued intermediate requests on rapid skips.
+    while let Ok(path) = requests.recv() {
+        // Leave the previous cover on screen until the replacement is ready.
+        let bytes = latest_cover(path, &requests, cover);
+        let message = if bytes.is_empty() {
+            "No usable cover, using MOD logo"
+        } else {
+            "Embedded cover ready for Custom Radio"
+        };
+        wheel::publish(bytes);
+        host.log(LogLevel::Info, message);
+    }
+}
+
+fn latest_cover(
+    mut path: Option<PathBuf>,
+    requests: &Receiver<Option<PathBuf>>,
+    load: impl Fn(&Path) -> Option<Vec<u8>> + std::panic::RefUnwindSafe,
+) -> Vec<u8> {
+    loop {
         for latest in requests.try_iter() {
             path = latest;
         }
-        wheel::publish(Vec::new());
-        if let Some(path) = path {
-            match std::panic::catch_unwind(|| cover(&path)) {
-                Ok(Some(bytes)) => {
-                    wheel::publish(bytes);
-                    host.log(LogLevel::Info, "Embedded cover ready for Custom Radio");
-                }
-                _ => host.log(LogLevel::Info, "No usable cover, using MOD logo"),
-            }
+        let bytes = path
+            .as_deref()
+            .and_then(|path| std::panic::catch_unwind(|| load(path)).ok().flatten());
+        // A skip during decoding supersedes even a failed or missing cover.
+        match requests.try_recv() {
+            Ok(newer) => path = newer,
+            Err(_) => return bytes.unwrap_or_default(),
         }
     }
 }
@@ -77,6 +92,30 @@ pub fn run(host: Host, requests: Receiver<Option<PathBuf>>) {
 mod tests {
     use super::*;
     use symphonia::core::meta::MetadataBuilder;
+
+    #[test]
+    fn skip_during_decode_discards_intermediate_results() {
+        let (send, requests) = std::sync::mpsc::channel();
+        let bytes = latest_cover(Some("first".into()), &requests, |path| {
+            if path == Path::new("first") {
+                send.send(Some("skipped".into())).unwrap();
+                return Some(vec![1]);
+            }
+            if path == Path::new("skipped") {
+                send.send(Some("latest".into())).unwrap();
+                return None;
+            }
+            Some(vec![2])
+        });
+        assert_eq!(bytes, [2]);
+    }
+
+    #[test]
+    fn missing_cover_or_empty_playlist_clears_previous_art() {
+        let (_send, requests) = std::sync::mpsc::channel();
+        assert!(latest_cover(Some("no-art".into()), &requests, |_| None).is_empty());
+        assert!(latest_cover(None, &requests, |_| Some(vec![1])).is_empty());
+    }
 
     #[test]
     #[ignore = "set RADIO_TEST_FILE to a track with a JPEG or PNG cover"]

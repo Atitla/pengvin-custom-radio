@@ -19,7 +19,7 @@ Use only one mod that adds a radio station at a time. PengVIn’s Spotify Radio 
 - Under **Pause → Settings → PengVIn → Mods**, turn off **D-pad Left shortcuts** to use custom bindings only. A notification shows each changed binding immediately. PengVIn remembers saved bindings across updates. Reset each song action to restore its defaults.
 - Turn off **Gameplay notifications** (on by default) to hide song and empty-folder notices. Settings confirmations, including key binding changes, still appear.
 - You can also adjust volume or turn off **Play local music** there. To remove the station, disable the package in the launcher before starting the game.
-- The wheel shows the first track’s cover before playback, then the current track’s cover. It prefers a front cover and crops a supported embedded JPEG or PNG to a square. A **MOD** logo appears while loading or when no usable artwork is available. The mod reads artwork locally and keeps thumbnails in memory.
+- The wheel shows the first track’s cover before playback, then the current track’s cover. It prefers a front cover and crops a supported embedded JPEG or PNG to a square. The previous cover stays visible while the next one loads. The **MOD** logo appears on first load or when a track has no usable artwork. The mod reads artwork locally and keeps thumbnails in memory.
 - When Custom Radio is centered on the wheel, the current song appears below the playback bar. The title comes from the filename without its extension.
 
 ## Music
