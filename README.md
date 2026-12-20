@@ -1,6 +1,6 @@
 # Custom Radio for PengVIn
 
-Custom Radio 0.2.2 adds a 23rd radio station for music on your PC. This Linux x86-64 preview targets GTA VI 1.0.2.1 and PengVIn mod ABI 1.4.
+Custom Radio 0.2.3 adds a 23rd radio station for music on your PC. This Linux x86-64 preview targets GTA VI 1.0.2.1 and PengVIn mod ABI 1.4.
 
 ## Install
 
