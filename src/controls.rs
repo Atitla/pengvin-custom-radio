@@ -15,6 +15,7 @@ use crate::{
 pub struct Settings {
     pub enabled: ConfigId,
     pub volume: ConfigId,
+    pub notifications: ConfigId,
     pub shortcuts: ConfigId,
     hotkeys: Mutex<[Hotkey; 2]>,
 }
@@ -76,6 +77,16 @@ impl Settings {
                 0,
             )
             .ok_or("Could not register volume")?;
+        let notifications = cfg
+            .register_bool(
+                "gameplay_notifications",
+                "Gameplay notifications",
+                "Show song and empty-folder notifications. Settings confirmations always appear.",
+                true,
+                None,
+                0,
+            )
+            .ok_or("Could not register gameplay notifications")?;
         let shortcuts = cfg
             .register_bool(
                 "dpad_shortcuts",
@@ -110,6 +121,7 @@ impl Settings {
         Ok(Self {
             enabled,
             volume,
+            notifications,
             shortcuts,
             hotkeys: Mutex::new([
                 Hotkey::new(host, next, "Next song"),

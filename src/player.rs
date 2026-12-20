@@ -23,6 +23,7 @@ pub enum Event {
         time: Instant,
         state: State,
         volume: i64,
+        notifications: bool,
     },
     Next,
     Previous,
@@ -100,6 +101,7 @@ struct Player {
     last_selected: Option<Instant>,
     playing: bool,
     gain: f32,
+    notifications: bool,
     retry: Option<Instant>,
 }
 
@@ -122,7 +124,8 @@ impl Player {
                 time,
                 state,
                 volume,
-            } => self.tick(time, state, volume),
+                notifications,
+            } => self.tick(time, state, volume, notifications),
             Event::Next | Event::Previous if self.playing => {
                 self.playlist.backwards = matches!(event, Event::Previous);
                 self.playback = None;
@@ -131,7 +134,8 @@ impl Player {
         }
     }
 
-    fn tick(&mut self, time: Instant, state: State, volume: i64) {
+    fn tick(&mut self, time: Instant, state: State, volume: i64, notifications: bool) {
+        self.notifications = notifications;
         // Walking past a speaker changes its gain almost every tick.
         let still_on_speaker = matches!(
             (self.previous, state),
@@ -178,7 +182,9 @@ impl Player {
     }
 
     fn announce(&self, title: &str) {
-        self.host.toast(&format!("Custom Radio · {title}"), 3000);
+        if self.notifications {
+            self.host.toast(&format!("Custom Radio · {title}"), 3000);
+        }
     }
 
     fn start(&mut self) {
@@ -285,6 +291,7 @@ pub fn run(host: Host, events: Receiver<Event>, covers: Sender<Option<PathBuf>>)
         last_selected: None,
         playing: false,
         gain: 0.0,
+        notifications: true,
         retry: None,
     };
     loop {

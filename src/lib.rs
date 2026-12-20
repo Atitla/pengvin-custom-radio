@@ -139,6 +139,7 @@ impl NativeMod for Radio {
             time,
             state,
             volume: config.get_int(settings.volume),
+            notifications: config.get_bool(settings.notifications),
         });
     }
 }

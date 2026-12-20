@@ -3,7 +3,7 @@
 fn radio_smoke() {
     use std::{
         ffi::c_void,
-        sync::atomic::{AtomicUsize, Ordering::*},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::*},
         time::Duration,
     };
     unsafe extern "C" {
@@ -170,6 +170,8 @@ fn radio_smoke() {
     }
     static REBOUND: AtomicUsize = AtomicUsize::new(0);
     static SHORTCUTS: AtomicUsize = AtomicUsize::new(0);
+    static NOTIFICATIONS: AtomicBool = AtomicBool::new(false);
+    const NOTIFICATIONS_ID: u32 = 3;
     unsafe extern "C" fn binding(
         _: usize,
         id: u32,
@@ -222,8 +224,13 @@ fn radio_smoke() {
         _: Option<config::ConfigBoolFn>,
         _: usize,
     ) -> u32 {
-        if unsafe { key.text(64) } == Some("dpad_shortcuts") {
-            SHORTCUTS.store(default as usize, SeqCst);
+        match unsafe { key.text(64) } {
+            Some("gameplay_notifications") => {
+                NOTIFICATIONS.store(default, SeqCst);
+                return NOTIFICATIONS_ID;
+            }
+            Some("dpad_shortcuts") => SHORTCUTS.store(default as usize, SeqCst),
+            _ => (),
         }
         1
     }
@@ -241,8 +248,8 @@ fn radio_smoke() {
     ) -> u32 {
         2
     }
-    extern "C" fn enabled(_: usize, _: u32) -> bool {
-        true
+    extern "C" fn enabled(_: usize, id: u32) -> bool {
+        id != NOTIFICATIONS_ID || NOTIFICATIONS.load(SeqCst)
     }
     extern "C" fn volume(_: usize, _: u32) -> i64 {
         60
@@ -355,6 +362,8 @@ fn radio_smoke() {
     // Finish shutdown before asserting, even if a check panics.
     let result = std::panic::catch_unwind(|| {
         assert_eq!(SHORTCUTS.load(SeqCst), 1);
+        assert!(NOTIFICATIONS.load(SeqCst));
+        NOTIFICATIONS.store(false, SeqCst);
         // No gameplay ticks or row selection changes between these renders.
         draw(&cb);
         assert!(TITLES.lock().unwrap().is_empty());
@@ -388,6 +397,19 @@ fn radio_smoke() {
         assert_eq!(ART.load(SeqCst), 0);
         check_scroll(&cb);
         assert_eq!(SAMPLES.load(SeqCst), 0);
+
+        // The empty-folder notice follows the live toggle on each tune-in.
+        tick(Car, 4);
+        assert!(TITLES.lock().unwrap().is_empty());
+        tick(Off, 4);
+        NOTIFICATIONS.store(true, SeqCst);
+        tick(Car, 4);
+        assert_eq!(
+            TITLES.lock().unwrap().pop().as_deref(),
+            Some("Custom Radio · Music folder is empty")
+        );
+        NOTIFICATIONS.store(false, SeqCst);
+
         std::fs::create_dir("mods/Custom Radio Music/album").unwrap();
         std::fs::write("mods/Custom Radio Music/album/00.mp3", b"broken").unwrap();
         let formats = ["wav", "flac", "mp3", "ogg", "m4a", "aac"];
@@ -404,6 +426,8 @@ fn radio_smoke() {
         assert_eq!(SAMPLES.load(SeqCst), 0);
         tick(Car, 10);
         assert!(SAMPLES.load(SeqCst) > 106_000);
+        // Audio and the progress bar work while track announcements are muted.
+        assert!(TITLES.lock().unwrap().is_empty());
         draw(&cb);
         let bar = BAR.lock().unwrap().clone();
         assert_eq!(bar.len(), 3);
@@ -482,6 +506,8 @@ fn radio_smoke() {
         tick(Headphones, 4);
         std::thread::sleep(Duration::from_millis(450));
         assert_eq!(PAUSED.load(SeqCst), 1);
+        assert!(TITLES.lock().unwrap().is_empty());
+        NOTIFICATIONS.store(true, SeqCst);
         tick(Car, 4);
         let sample = |buttons| {
             let mut pad = Pad {
