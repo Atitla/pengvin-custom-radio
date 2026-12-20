@@ -33,6 +33,7 @@ fn radio_smoke() {
     }
     use Scenario::*;
 
+    static UNLOCKED: AtomicUsize = AtomicUsize::new(22);
     static SCENARIO: Mutex<Scenario> = Mutex::new(Off);
     static OPENED: AtomicUsize = AtomicUsize::new(0);
     static FLUSHED: AtomicUsize = AtomicUsize::new(0);
@@ -98,7 +99,7 @@ fn radio_smoke() {
             3 => (state != NoReceiver) as u64,
             4 => matches!(state, CarRetuning | PersonalRetuning) as u64,
             5 if n == 1 => {
-                if unsafe { *args } == 22 && state != WrongKey {
+                if unsafe { *args } == UNLOCKED.load(SeqCst) as u64 && state != WrongKey {
                     0x4d4f4446
                 } else {
                     123
@@ -107,9 +108,9 @@ fn radio_smoke() {
             6 => match state {
                 Off => 255,
                 Stock => 2,
-                _ => 22,
+                _ => UNLOCKED.load(SeqCst) as u64,
             },
-            11 => 22,
+            11 => UNLOCKED.load(SeqCst) as u64,
             12 if n == 0 => (state == GamePaused) as u64, // Paused with Custom Radio still powered.
             7 => matches!(state, Stock | Phone | PersonalRetuning | StalePlayerStation) as u64,
             8 => (1f32 / 60.).to_bits() as u64,
@@ -311,6 +312,8 @@ fn radio_smoke() {
     }
     let log = MockLog::new();
     let mut host = mock_host_api(&log);
+    let unlocked: usize = std::env::var("RADIO_TEST_UNLOCKED").unwrap().parse().unwrap();
+    UNLOCKED.store(unlocked, SeqCst);
     setup();
     host.memory.read = read_mem;
     host.memory.write = write_mem;
@@ -351,6 +354,26 @@ fn radio_smoke() {
     put(site, &[0]);
     assert!(!unsafe { entry(&host, &mut cb) });
     setup();
+    // Let the save finish loading before trying to publish a station.
+    assert!(unsafe { entry(&host, &mut cb) });
+    UNLOCKED.store(unlocked - 1, SeqCst);
+    unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
+    assert_eq!(snapshot(), original);
+    UNLOCKED.store(unlocked, SeqCst);
+    unsafe { cb.tick.unwrap()(cb.user, 1, 0.02, true) };
+    assert_ne!(snapshot(), original);
+    unsafe { cb.shutdown.unwrap()(cb.user) };
+    assert_eq!(snapshot(), original);
+
+    // Refuse a second copy of WKTT even when the unlocked count is valid.
+    let duplicate = BASE + 0x18000 + 21 * 0x500 + 0x400;
+    num(duplicate + 8, 0x8aa15692);
+    num(duplicate + 12, 22000);
+    assert!(unsafe { entry(&host, &mut cb) });
+    unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
+    assert_eq!(snapshot(), original);
+    unsafe { cb.shutdown.unwrap()(cb.user) };
+    setup();
     for offset in [0x40, 0x840, 0x964] {
         FAIL.store(MANAGER + offset, SeqCst);
         assert!(unsafe { entry(&host, &mut cb) }, "{:?}", log.entries());
@@ -389,7 +412,7 @@ fn radio_smoke() {
         assert!(TITLES.lock().unwrap().is_empty());
         tick(Off, 3);
         let table = snapshot();
-        let gap = 0x40 + 22 * 8;
+        let gap = 0x40 + unlocked * 8;
         assert_eq!(&table[0x40..gap], &original[0x40..gap]);
         assert_eq!(
             &table[gap..gap + 8],
@@ -402,7 +425,7 @@ fn radio_smoke() {
             &original[gap..0x40 + 141 * 8]
         );
         assert_eq!(&table[0x840..0x844], &142u32.to_le_bytes());
-        assert_eq!(&table[0x964..], &23u32.to_le_bytes());
+        assert_eq!(&table[0x964..], &(unlocked as u32 + 1).to_le_bytes());
         check_label();
         draw(&cb);
         assert!(LOGO.load(SeqCst) > 30);
@@ -454,6 +477,25 @@ fn radio_smoke() {
         assert_eq!(title, "0 L'ete a Liege");
         assert!((center - 960.).abs() < 0.1);
         assert!(top > bar[0].1 + 26.); // 16 px text and 10 px vertical padding
+        // Reload a save with no unlocks and return to the newer one. The
+        // original installation snapshot must not constrain the live index.
+        if unlocked > 22 {
+            let newer = snapshot();
+            let carousel = CONTEXT + 0x3000 + 3 * 0x400;
+            let mut older = newer.clone();
+            older[0x40 + 22 * 8..0x40 + (unlocked + 1) * 8].rotate_right(8);
+            older[0x964..].copy_from_slice(&23u32.to_le_bytes());
+            for (count, registry) in [(22, &older), (unlocked, &newer)] {
+                put(MANAGER, registry);
+                UNLOCKED.store(count, SeqCst);
+                num(carousel + 0x1c4, count as u32 + 3);
+                tick(Car, 2);
+                draw(&cb);
+                assert_eq!(snapshot(), *registry);
+                assert_eq!(BAR.lock().unwrap().len(), 3, "missing bar after loading {count} stations");
+                assert_eq!(TRACK_TITLE.lock().unwrap().as_ref().unwrap().0, title);
+            }
+        }
         // Start halfway through the WAV and hear 2048 output frames at each speed.
         QUEUE.store(5000, SeqCst);
         let mut pad = Pad { buttons: input::PAD_DPAD_LEFT, ..Pad::default() };
@@ -639,11 +681,47 @@ fn radio_smoke() {
     assert_eq!(snapshot(), modified);
     put(MANAGER, &original);
 
+    // A save applied late can move our station while the game is running.
+    assert!(unsafe { entry(&host, &mut cb) });
+    unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
+    let slot = 0x40 + unlocked * 8;
+    let published = snapshot();
+    // A save can update the counts and station pointers in separate ticks.
+    num(MANAGER + 0x964, 0);
+    unsafe { cb.tick.unwrap()(cb.user, 1, 0.02, true) };
+    LOGO.store(0, SeqCst);
+    draw(&cb);
+    assert_eq!(LOGO.load(SeqCst), 0);
+    put(MANAGER, &published);
+    put(MANAGER + slot, &published[slot + 8..slot + 16]);
+    unsafe { cb.tick.unwrap()(cb.user, 2, 0.02, true) };
+    ptr(MANAGER + slot + 8, NEW);
+    num(MANAGER + 0x964, unlocked as u32 + 2);
+    UNLOCKED.store(unlocked + 1, SeqCst);
+    let carousel = CONTEXT + 0x3000 + 3 * 0x400;
+    num(carousel + 0x1c4, unlocked as u32 + 4);
+    let moved = snapshot();
+    *SCENARIO.lock().unwrap() = Car;
+    TITLES.lock().unwrap().clear();
+    NOTIFICATIONS.store(true, SeqCst);
+    for frame in 1..=5 {
+        unsafe { cb.tick.unwrap()(cb.user, frame, 0.02, true) };
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    LOGO.store(0, SeqCst);
+    draw(&cb);
+    unsafe { cb.shutdown.unwrap()(cb.user) };
+    assert!(LOGO.load(SeqCst) > 30, "missing tile after live unlock");
+    assert_eq!(snapshot(), moved);
+    assert_eq!(TITLES.lock().unwrap().pop().as_deref(), Some("Custom Radio · Music folder is empty"));
+    put(MANAGER, &original);
+    UNLOCKED.store(unlocked, SeqCst);
+
     // Never restore our snapshot over another mod's later change.
     *SCENARIO.lock().unwrap() = Off;
     assert!(unsafe { entry(&host, &mut cb) });
     unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
-    ptr(MANAGER + 0x40 + 22 * 8, NEW + 0x100);
+    ptr(MANAGER + 0x40 + unlocked * 8, NEW + 0x100);
     let changed = snapshot();
     unsafe {
         cb.tick.unwrap()(cb.user, 1, 0.02, true);

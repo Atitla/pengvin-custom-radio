@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use pengvin_mod::{Host, LogLevel, hooks::Regs, overlay::Overlay};
 
 use super::{HOOK_GATE, LIVE};
+pub(super) use layout::set_visible_stations;
 pub use render::{publish, set_progress};
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]

@@ -63,7 +63,12 @@ def main():
         generate_tracks(tmp)
         build_host(tmp)
         shutil.copy(ROOT / "target/release/libcustom_radio.so", tmp)
-        subprocess.run(["./host", "radio_smoke", "--nocapture"], cwd=tmp, check=True, timeout=20)
+        for unlocked in (22, 23, 24):
+            print(f"Testing {unlocked} unlocked stations", flush=True)
+            env = dict(os.environ, RADIO_TEST_UNLOCKED=str(unlocked))
+            subprocess.run(
+                ["./host", "radio_smoke", "--nocapture"], cwd=tmp, env=env, check=True, timeout=20
+            )
 
 
 if __name__ == "__main__":

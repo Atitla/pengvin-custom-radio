@@ -121,13 +121,17 @@ impl NativeMod for Radio {
             return;
         };
         let config = self.host.config();
-        let active = ready && self.station.ensure_registered(&self.receiver);
+        let index = if ready {
+            self.station.ensure_registered(&self.receiver)
+        } else {
+            None
+        };
         let state = if !config.get_bool(settings.enabled) {
             receiver::State::Disabled
-        } else if !active {
-            receiver::State::WaitingForPlayer
+        } else if let Some(index) = index {
+            self.receiver.sample(index)
         } else {
-            self.receiver.sample()
+            receiver::State::WaitingForPlayer
         };
         station::wheel::report(self.host);
         station::wheel::set_open(state.can_show_wheel() && self.station.wheel_open());

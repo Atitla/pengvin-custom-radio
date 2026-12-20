@@ -2,11 +2,19 @@
 //! Widget traversal adapted from PengVIn mods/spotify-radio/src/wheel.rs.
 //! Measure the carousel after layout, excluding clipped duplicates and hidden menus.
 use std::cell::RefCell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use super::{EDGE_REBUILT, Rect, SLOT_TOLERANCE, Sample, Tile};
 use crate::station::Game;
+
+// The carousel repeats one cell at each end for scrolling across the seam.
+// A newly unlocked station can grow the list even when our index stays put.
+static EXPECTED_CELLS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_visible_stations(visible: usize) {
+    EXPECTED_CELLS.store(visible as u32 + 2, Ordering::Relaxed);
+}
 
 const SCREEN: u32 = 0x2c790e9c;
 const TEXT: usize = 0x61a2c90;
@@ -158,7 +166,9 @@ fn visible(game: &Game, mut widget: usize, root: usize) -> bool {
 fn sample(game: &Game, widgets: &WheelWidgets) -> Option<Sample> {
     let list = widgets.named_widget(game, widgets.list, LIST, CAROUSEL_NAME)?;
     let root = widgets.context + 0x18;
-    if game.u32(list + 0x1c4)? != 25 || !visible(game, list, root) {
+    if game.u32(list + 0x1c4)? != EXPECTED_CELLS.load(Ordering::Relaxed)
+        || !visible(game, list, root)
+    {
         return None;
     }
     let viewport = game.ptr(list + 0x70)?;

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use pengvin_mod::hooks::Natives;
 
-use crate::station::{STATION_KEY, STOCK_UNLOCKED, speakers};
+use crate::station::{STATION_KEY, speakers};
 
 type Entity = [u64; 2];
 const SPEAKER_INTERVAL: Duration = Duration::from_millis(50);
@@ -56,6 +56,7 @@ pub enum State {
         retuning: bool,
         station: u32,
         index: u32,
+        custom_index: u32,
         local_on: bool,
         car_on: bool,
     },
@@ -84,9 +85,10 @@ impl State {
                 retuning: false,
                 station: STATION_KEY,
                 index,
+                custom_index,
                 car_on: true,
                 ..
-            } => index == STOCK_UNLOCKED as u32,
+            } => index == custom_index,
             // Each power flag belongs to its own station query.
             Self::Personal {
                 local_on,
@@ -134,8 +136,8 @@ impl Receiver {
         })
     }
 
-    pub fn sample(&self) -> State {
-        self.read().unwrap_or_else(State::Failed)
+    pub fn sample(&self, custom_index: u32) -> State {
+        self.read(custom_index).unwrap_or_else(State::Failed)
     }
 
     // Both registration and playback check the script thread before querying the title.
@@ -205,7 +207,7 @@ impl Receiver {
             && self.station_of(entity) == Some(STATION_KEY)
     }
 
-    fn read(&self) -> Result<State, &'static str> {
+    fn read(&self, custom_index: u32) -> Result<State, &'static str> {
         if !self.api.on_script_thread() {
             return Err("script thread");
         }
@@ -224,7 +226,7 @@ impl Receiver {
         }
         let [seated] = unsafe { self.api.call::<1>(self.seated, &ped) }.ok_or("seated")?;
         if seated as u8 != 0 && self.flag(self.vehicle_has_radio, "vehicle radio")? {
-            self.vehicle_state(ped)
+            self.vehicle_state(ped, custom_index)
         } else {
             // A bicycle has no receiver of its own.
             self.personal_or_speaker(ped)
@@ -246,7 +248,7 @@ impl Receiver {
         Ok(self.speaker_level(ped).map_or(personal, State::Speaker))
     }
 
-    fn vehicle_state(&self, [lo, hi]: Entity) -> Result<State, &'static str> {
+    fn vehicle_state(&self, [lo, hi]: Entity, custom_index: u32) -> Result<State, &'static str> {
         // SAFETY: Pass the ped and false, and reserve both vehicle result cells.
         let vehicle = unsafe { self.api.call::<2>(self.vehicle, &[lo, hi, 0]) }.ok_or("vehicle")?;
         if vehicle == [0; 2] {
@@ -254,7 +256,7 @@ impl Receiver {
         }
         let car_on = self.powered(vehicle).ok_or("car power")?;
         let index = self.station_index()?;
-        let station = if index <= STOCK_UNLOCKED as u32 {
+        let station = if index <= custom_index {
             // SAFETY: The station query takes one valid index and returns a key.
             unsafe { self.api.call::<1>(self.station, &[u64::from(index)]) }
                 .ok_or("station name")?[0] as u32
@@ -266,6 +268,7 @@ impl Receiver {
             retuning: self.flag(self.retuning, "retuning")?,
             station,
             index,
+            custom_index,
             local_on: self.flag(self.local_power, "local power")?,
             car_on,
         })
@@ -304,6 +307,7 @@ mod tests {
         State::Car {
             station,
             index,
+            custom_index: 22,
             car_on,
             retuning: false,
             has_radio: true,

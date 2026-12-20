@@ -79,7 +79,7 @@ unsafe extern "C" fn call(
             let d = unsafe { std::slice::from_raw_parts(a[1] as *const u8, 80) };
             if d[8..12] != 0x4d4f4446u32.to_le_bytes()
                 || d[1] & 0x3c != 0
-                || d[12..16] != 24000u32.to_le_bytes()
+                || d[12..16] != ((UNLOCKED.load(SeqCst) as u32 + 2) * 1000).to_le_bytes()
             {
                 return false;
             }
@@ -125,13 +125,14 @@ fn setup() {
     );
     ptr(BASE + 0xab5cdf8, MANAGER);
     num(MANAGER + 0x840, 141);
-    num(MANAGER + 0x964, 22);
+    let unlocked = UNLOCKED.load(SeqCst);
+    num(MANAGER + 0x964, unlocked as u32);
     for i in 0..141 {
         let station = BASE + 0x18000 + i * 0x500;
         let desc = station + 0x400;
         ptr(MANAGER + 0x40 + i * 8, station);
         ptr(station + 0x360, desc);
-        put(desc, &[0x10, if i == 32 { 16 } else { 0 }]);
+        put(desc, &[0x10, if i >= unlocked { 16 } else { 0 }]);
         num(
             desc + 8,
             match i {
@@ -141,6 +142,14 @@ fn setup() {
             },
         );
         num(desc + 12, (i as u32 + 2) * 1000);
+    }
+    if unlocked == 24 {
+        // A newly visible station sorts before WKTT, pushing it to slot 21.
+        let table = snapshot();
+        let start = 0x40 + 20 * 8;
+        put(MANAGER + start + 8, &table[start..start + 16]);
+        put(MANAGER + start, &table[start + 16..start + 24]);
+        num(BASE + 0x18000 + 22 * 0x500 + 0x400 + 12, 21500);
     }
     let slots = CONTEXT + 0x2000;
     num(CONTEXT + 0x12e4, 8);
@@ -167,7 +176,8 @@ fn setup() {
         num(w + 0x134, name);
     }
     let root = CONTEXT + 0x18;
-    num(node(3) + 0x1c4, 25);
+    // Include Custom Radio and the two cells used for wraparound.
+    num(node(3) + 0x1c4, unlocked as u32 + 3);
     for (child, parent) in [(7, 6), (6, 5), (5, 3), (3, 4), (4, 8)] {
         ptr(
             node(child) + 0x70,
@@ -340,6 +350,13 @@ fn check_scroll(cb: &ModCallbacks) {
             offset.map(|f| (906. + 124. * f).round() as i32)
         );
     };
+    // A different list length must still hide the overlay.
+    let cells = UNLOCKED.load(SeqCst) as u32 + 3;
+    for wrong in [cells - 1, cells + 1] {
+        num(node(3) + 0x1c4, wrong);
+        expect(None);
+    }
+    num(node(3) + 0x1c4, cells);
     // Overlay should survive a transient jump and missing binding.
     pos(6, -1.);
     expect(Some(-1.));

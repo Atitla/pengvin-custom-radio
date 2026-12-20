@@ -162,24 +162,24 @@ impl Station {
         Ok(())
     }
 
-    pub fn ensure_registered(&self, receiver: &Receiver) -> bool {
+    pub fn ensure_registered(&self, receiver: &Receiver) -> Option<u32> {
         let game = &self.game;
         if !game.host.natives().on_script_thread() {
-            return false;
+            return None;
         }
         let Ok(mut registry) = self.registry.lock() else {
-            return false;
+            return None;
         };
         if registry.stopped {
-            return false;
+            return None;
         }
         match registry.register(game, receiver) {
-            Ok(ready) => ready,
+            Ok(index) => index,
             Err(e) => {
                 HOOK_GATE.store(0, Ordering::Release);
                 registry.stopped = true;
                 game.host.log(LogLevel::Error, e);
-                false
+                None
             }
         }
     }
