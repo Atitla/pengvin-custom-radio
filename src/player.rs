@@ -3,6 +3,7 @@ mod playlist;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ struct Playback {
     host: Host,
     handle: u32,
     song: Song,
+    title: Arc<str>,
     first_write: bool,
 }
 
@@ -65,7 +67,7 @@ impl Playback {
         for i in 0..MAX_WRITES {
             let queued = audio.stream_queued(self.handle);
             if i == 0 {
-                wheel::set_progress(Some(self.song.progress(queued)));
+                wheel::set_progress(Some((self.song.progress(queued), Arc::clone(&self.title))));
             }
             if queued >= TARGET_FRAMES {
                 break;
@@ -206,11 +208,17 @@ impl Player {
             self.retry = Some(Instant::now() + Duration::from_secs(5));
             return;
         };
+        let title: Arc<str> = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into();
         let spec = song.spec;
         self.playback = Some(Playback {
             host: self.host,
             handle,
             song,
+            title: Arc::clone(&title),
             first_write: true,
         });
         self.retry = None;
@@ -226,11 +234,7 @@ impl Player {
         // Keep searching backwards through bad files, then resume normal play.
         self.playlist.backwards = false;
         self.update_art();
-        if let Some((path, _)) = self.playlist.current()
-            && let Some(name) = path.file_stem()
-        {
-            self.announce(&name.to_string_lossy());
-        }
+        self.announce(&title);
     }
 
     fn sync_pause(&mut self) {

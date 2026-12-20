@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Draw a measured tile and its playback bar on the overlay thread.
-use std::sync::{Mutex, atomic::Ordering};
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use pengvin_mod::overlay::Overlay;
 
@@ -26,9 +27,11 @@ pub fn publish(bytes: Vec<u8>) {
     }
 }
 
-static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+// A single snapshot keeps the title in sync with the clock during skips and pauses.
+type NowPlaying = (Progress, Arc<str>);
+static PROGRESS: Mutex<Option<NowPlaying>> = Mutex::new(None);
 
-pub fn set_progress(progress: Option<Progress>) {
+pub fn set_progress(progress: Option<NowPlaying>) {
     if let Ok(mut current) = PROGRESS.lock() {
         *current = progress;
     }
@@ -37,9 +40,9 @@ pub fn set_progress(progress: Option<Progress>) {
 pub(super) fn draw(overlay: &Overlay, tile: Tile) {
     let (rect, clip) = (tile.rect, tile.clip);
     if tile.offset().abs() < 0.025 {
-        let current = PROGRESS.lock().ok().and_then(|p| *p);
-        if let Some(progress) = current {
-            playback_bar(overlay, clip, progress);
+        let current = PROGRESS.lock().ok().and_then(|p| p.clone());
+        if let Some((progress, title)) = current {
+            playback_bar(overlay, clip, progress, &title);
         }
     }
     let Ok(mut art) = ART.try_lock() else { return };
@@ -82,7 +85,30 @@ fn time_label(progress: Progress) -> String {
     format!("{elapsed} / {total}")
 }
 
-fn playback_bar(overlay: &Overlay, clip: Rect, progress: Progress) {
+fn fit_title(title: &str, width: f32, measure: impl Fn(&str) -> f32) -> Cow<'_, str> {
+    if measure(title) <= width {
+        return Cow::Borrowed(title);
+    }
+
+    // Find the longest UTF-8 prefix that leaves room for the ellipsis.
+    let available = width - measure("...");
+    if available < 0. {
+        return Cow::Borrowed("");
+    }
+    let (mut start, mut end) = (0, title.len());
+    while start < end {
+        let mid = (start + end).div_ceil(2);
+        let boundary = title.ceil_char_boundary(mid);
+        if measure(&title[..boundary]) <= available {
+            start = boundary;
+        } else {
+            end = mid - 1;
+        }
+    }
+    Cow::Owned(format!("{}...", title[..start].trim_end()))
+}
+
+fn playback_bar(overlay: &Overlay, clip: Rect, progress: Progress, title: &str) {
     let label = time_label(progress);
     let scale = clip.w * overlay.width / 612.;
     let (text_w, text_h) = overlay.measure(&label, scale);
@@ -120,6 +146,15 @@ fn playback_bar(overlay: &Overlay, clip: Rect, progress: Progress) {
         }
     }
     overlay.text(x + width - pad, y + 5. * scale, &label, scale, [1.; 4], 2);
+
+    let center = x + width * 0.5;
+    let top = y + height + 5. * scale;
+    let shadow = 1.5 * scale;
+    if top + text_h + shadow <= overlay.height {
+        let title = fit_title(title, width, |s| overlay.measure(s, scale).0);
+        overlay.text(center, top + shadow, &title, scale, [0., 0., 0., 0.85], 1);
+        overlay.text(center, top, &title, scale, [1.; 4], 1);
+    }
 }
 
 // Original pixel lettering and sunset stripes, scalable even without textures.
@@ -172,4 +207,14 @@ fn time_without_duration() {
         }),
         "2:05 / --:--"
     );
+}
+
+#[test]
+fn title_uses_measured_width_and_preserves_utf8() {
+    let measure = |s: &str| s.chars().map(|c| if c.is_ascii() { 1. } else { 2. }).sum();
+    assert_eq!(fit_title("Café", 5., measure), "Café");
+    assert_eq!(fit_title("Café Radio", 8., measure), "Café...");
+    assert_eq!(fit_title("Café Radio", 7., measure), "Caf...");
+    assert_eq!(fit_title("山の音楽", 5., measure), "山...");
+    assert_eq!(fit_title("山の音楽", 2., measure), "");
 }

@@ -217,16 +217,17 @@ fn check_label() {
 }
 static BAR: Mutex<Vec<(f32, f32, f32)>> = Mutex::new(Vec::new());
 static TIME: Mutex<Option<(String, f32, i32)>> = Mutex::new(None);
-unsafe extern "C" fn measure_time(_: usize, _: Utf8, _: f32, w: *mut f32, h: *mut f32) {
+static TRACK_TITLE: Mutex<Option<(String, f32, f32)>> = Mutex::new(None);
+unsafe extern "C" fn measure_text(_: usize, _: Utf8, _: f32, w: *mut f32, h: *mut f32) {
     unsafe {
         *w = 96.;
         *h = 16.;
     }
 }
-unsafe extern "C" fn draw_time(
+unsafe extern "C" fn draw_text(
     _: usize,
     x: f32,
-    _: f32,
+    y: f32,
     label: Utf8,
     _: f32,
     _: f32,
@@ -236,7 +237,11 @@ unsafe extern "C" fn draw_time(
     align: i32,
 ) {
     let text = unsafe { label.text(128) }.unwrap_or_default();
-    *TIME.lock().unwrap() = Some((text.to_owned(), x, align));
+    if align == 1 {
+        *TRACK_TITLE.lock().unwrap() = Some((text.to_owned(), x, y));
+    } else {
+        *TIME.lock().unwrap() = Some((text.to_owned(), x, align));
+    }
 }
 unsafe extern "C" fn rect(
     _: usize,
@@ -301,8 +306,9 @@ fn draw(cb: &ModCallbacks) {
     let mut o = dummy_overlay();
     BAR.lock().unwrap().clear();
     *TIME.lock().unwrap() = None;
-    o.text = draw_time;
-    o.measure = measure_time;
+    *TRACK_TITLE.lock().unwrap() = None;
+    o.text = draw_text;
+    o.measure = measure_text;
     o.rect = rect;
     o.image_load_memory = upload;
     o.image_draw_memory = art;
