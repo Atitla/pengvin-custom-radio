@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Adapted from PengVIn mods/spotify-radio/src/title.rs for the Rust 1.4 SDK.
+//! Adapted from PengVIn mods/spotify-radio/src/title.rs for the Rust SDK.
 //! The title owns the receiver and station. We only supply the local audio.
 mod label;
 mod registry;
@@ -174,7 +174,10 @@ impl Station {
             return None;
         }
         match registry.register(game, receiver) {
-            Ok(index) => index,
+            Ok(index) => {
+                HOOK_GATE.store(u64::from(index.is_some()), Ordering::Release);
+                index
+            }
             Err(e) => {
                 HOOK_GATE.store(0, Ordering::Release);
                 registry.stopped = true;
@@ -193,6 +196,7 @@ impl Drop for Station {
     fn drop(&mut self) {
         HOOK_GATE.store(0, Ordering::Release);
         *LIVE.write().unwrap_or_else(|e| e.into_inner()) = None;
+        wheel::set_open(false);
         speakers::stop();
         self.registry
             .get_mut()

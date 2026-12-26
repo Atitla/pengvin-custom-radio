@@ -9,6 +9,7 @@ use crate::receiver::Receiver;
 use super::{Game, HOOK_GATE, Ordering, STATION_KEY, STOCK_UNLOCKED, WKTT_KEY};
 
 const STOCK_COUNT: usize = 141;
+const MAX_ALLOCATIONS: u8 = 8;
 const TABLE_BYTES: usize = (STOCK_COUNT + 1) * 8;
 const MANAGER: usize = 0xab5cdf8;
 const TABLE: usize = 0x40;
@@ -21,6 +22,7 @@ const RADIO_LOCK: usize = 0xaad44e0;
 pub(super) struct Registry {
     pub(super) stopped: bool,
     installed: Option<Installation>,
+    allocations: u8,
 }
 
 struct Installation {
@@ -29,8 +31,8 @@ struct Installation {
     original_unlocked: usize,
     index: usize,
     waiting: bool,
-    original: Vec<u8>,
-    published: Vec<u8>,
+    original: [u8; TABLE_BYTES],
+    published: [u8; TABLE_BYTES],
 }
 
 impl Registry {
@@ -39,29 +41,42 @@ impl Registry {
         game: &Game,
         receiver: &Receiver,
     ) -> Result<Option<u32>, &'static str> {
-        let manager = game.ptr(game.base + MANAGER);
-        if let Some(installed) = &mut self.installed {
-            return Ok(installed.current_index(game, manager));
-        }
-        let Some(manager) = manager else {
+        let Some(manager) = game.ptr(game.base + MANAGER) else {
             return Ok(None);
         };
-
-        let unlocked = game
-            .u32(manager + UNLOCKED)
-            .ok_or("unreadable unlocked count")? as usize;
-        if unlocked < STOCK_UNLOCKED || receiver.unlocked_count()? as usize != unlocked {
+        // A save can reorder, clear or rebuild the registry between ticks.
+        // Check membership and counts together, even on the steady-state path.
+        let lock = RadioLock::acquire(game, manager).ok_or("radio lock unavailable")?;
+        if game.ptr(game.base + MANAGER) != Some(manager) {
             return Ok(None);
         }
-        let total = game
-            .u32(manager + TOTAL)
-            .ok_or("unreadable station count")?;
-        if unlocked >= STOCK_COUNT || total != STOCK_COUNT as u32 {
+        let (Some(total), Some(unlocked)) =
+            (game.u32(manager + TOTAL), game.u32(manager + UNLOCKED))
+        else {
+            return Ok(None);
+        };
+        let unlocked = unlocked as usize;
+        if total == 0 || unlocked < STOCK_UNLOCKED {
+            return Ok(None);
+        }
+        if let Some(installed) = &mut self.installed
+            && total as usize != STOCK_COUNT
+        {
+            return Ok(installed.current_index(&lock, total as usize, unlocked));
+        }
+        if unlocked > STOCK_COUNT || total as usize != STOCK_COUNT {
             game.host.log(
                 LogLevel::Error,
                 &format!("Radio registry has {total} stations, {unlocked} unlocked"),
             );
             return Err("unsupported registry counts");
+        }
+        HOOK_GATE.store(0, Ordering::Release);
+        // Avoid calling script natives while holding the title lock. Verify
+        // the manager and both counts again before allocating anything.
+        drop(lock);
+        if receiver.unlocked_count()? as usize != unlocked {
+            return Ok(None);
         }
         // Existing broadcast indices stay unchanged. Wait only for a hidden
         // receiver, whose index will shift, rather than requiring radio OFF.
@@ -69,10 +84,23 @@ impl Registry {
         if index >= unlocked as u32 && index != 255 {
             return Ok(None);
         }
+        // The title retains station descriptors. Bound allocations even if it
+        // repeatedly rebuilds a valid stock table during the same session.
+        if self.allocations >= MAX_ALLOCATIONS {
+            return Err("station allocation limit reached");
+        }
         let lock = RadioLock::acquire(game, manager).ok_or("radio lock unavailable")?;
+        if !lock.stock_counts(unlocked) {
+            return Ok(None);
+        }
+        if let Some(old) = &self.installed
+            && lock.slot(old.station)?.is_some()
+        {
+            return Ok(None);
+        }
         self.installed = Some(lock.install(unlocked)?);
+        self.allocations += 1;
         super::wheel::set_visible_stations(unlocked + 1);
-        HOOK_GATE.store(1, Ordering::Release);
         game.host.log(
             LogLevel::Info,
             &format!(
@@ -87,38 +115,52 @@ impl Registry {
             return;
         };
         let manager = installed.manager;
-        if let Some(lock) = RadioLock::acquire(game, manager)
-            && game.ptr(game.base + MANAGER) == Some(manager)
-            && game.u32(manager + TOTAL) == Some((STOCK_COUNT + 1) as u32)
-            && game.u32(manager + UNLOCKED) == Some(installed.original_unlocked as u32 + 1)
-            && lock
-                .table()
-                .is_ok_and(|current| current == installed.published)
+        let Some(lock) = RadioLock::acquire(game, manager) else {
+            return;
+        };
+        let unlocked = installed.original_unlocked;
+        if game.ptr(game.base + MANAGER) != Some(manager)
+            || game.u32(manager + TOTAL) != Some((STOCK_COUNT + 1) as u32)
+            || game.u32(manager + UNLOCKED) != Some(unlocked as u32 + 1)
+            || lock.table().as_ref() != Ok(&installed.published)
         {
-            lock.restore_stock(&installed.original, installed.original_unlocked);
+            return;
+        }
+        if !lock.publish(&installed.original, STOCK_COUNT, unlocked) {
+            let restored = lock.publish(&installed.published, STOCK_COUNT + 1, unlocked + 1);
+            game.host.log(
+                LogLevel::Error,
+                if restored {
+                    "Station removal failed, restored published table"
+                } else {
+                    "Station removal and rollback failed"
+                },
+            );
         }
         // The title may still hold references to the station and its descriptor.
     }
 }
 
 impl Installation {
-    // A save load can temporarily clear the list or move our station in either
-    // direction. Only resume on the same manager and the exact installed pointer.
-    // Never reinsert a station or rewrite the shutdown snapshot during a reload.
-    fn current_index(&mut self, game: &Game, manager: Option<usize>) -> Option<u32> {
-        let (index, visible) = match self.locate(game, manager) {
-            Ok(position) => position,
-            Err(reason) => {
-                if !self.waiting {
-                    self.waiting = true;
-                    HOOK_GATE.store(0, Ordering::Release);
-                    game.host.log(
-                        LogLevel::Warn,
-                        &format!("radio registry changed ({reason}), waiting for Custom Radio"),
-                    );
-                }
-                return None;
+    fn current_index(&mut self, lock: &RadioLock<'_>, total: usize, visible: usize) -> Option<u32> {
+        let game = lock.game;
+        let slot = if total == STOCK_COUNT + 1 && (STOCK_UNLOCKED + 1..=total).contains(&visible) {
+            lock.slot(self.station)
+                .ok()
+                .flatten()
+                .filter(|&i| i < visible)
+        } else {
+            None
+        };
+        let Some(index) = slot else {
+            if !self.waiting {
+                self.waiting = true;
+                game.host.log(
+                    LogLevel::Warn,
+                    "radio registry changed, waiting for Custom Radio",
+                );
             }
+            return None;
         };
         super::wheel::set_visible_stations(visible);
         if self.waiting || self.index != index {
@@ -128,34 +170,8 @@ impl Installation {
             );
             self.index = index;
             self.waiting = false;
-            HOOK_GATE.store(1, Ordering::Release);
         }
         Some(index as u32)
-    }
-
-    fn locate(&self, game: &Game, manager: Option<usize>) -> Result<(usize, usize), &'static str> {
-        if manager != Some(self.manager) {
-            return Err("station manager unavailable or replaced");
-        }
-        if game.u32(self.manager + TOTAL) != Some((STOCK_COUNT + 1) as u32) {
-            return Err("unexpected station total");
-        }
-        let visible = game
-            .u32(self.manager + UNLOCKED)
-            .ok_or("unreadable station count")? as usize;
-        // The original save may have more unlocked stations than the current one.
-        if !(STOCK_UNLOCKED + 1..=STOCK_COUNT + 1).contains(&visible) {
-            return Err("unexpected visible count");
-        }
-        let ours = |i: usize| game.ptr(self.manager + TABLE + i * 8) == Some(self.station);
-        let index = if self.index < visible && ours(self.index) {
-            self.index
-        } else {
-            (STOCK_UNLOCKED..visible)
-                .find(|&i| ours(i))
-                .ok_or("installed station missing")?
-        };
-        Ok((index, visible))
     }
 }
 
@@ -189,12 +205,27 @@ impl<'a> RadioLock<'a> {
             && game.u32(self.manager + UNLOCKED) == Some(unlocked as u32)
     }
 
-    fn table(&self) -> Result<Vec<u8>, &'static str> {
-        let mut bytes = vec![0; TABLE_BYTES];
+    fn table(&self) -> Result<[u8; TABLE_BYTES], &'static str> {
+        let mut bytes = [0; TABLE_BYTES];
         self.game
             .bytes(self.manager + TABLE, &mut bytes)
             .ok_or("unreadable station table")?;
         Ok(bytes)
+    }
+
+    fn slot(&self, station: usize) -> Result<Option<usize>, &'static str> {
+        let table = self.table()?;
+        let mut slots = table
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, bytes)| (*bytes == station.to_le_bytes()).then_some(i));
+        let first = slots.next();
+        if slots.next().is_some() {
+            return Err("duplicate custom station");
+        }
+        Ok(first)
     }
 
     fn write(&self, offset: usize, bytes: &[u8]) -> bool {
@@ -203,17 +234,13 @@ impl<'a> RadioLock<'a> {
         unsafe { self.game.host.memory().write(self.manager + offset, bytes) }
     }
 
-    fn restore_stock(&self, original: &[u8], unlocked: usize) {
-        // Try all three writes even if one fails. Include the unused tail slot.
-        self.write(TABLE, original);
-        self.write(TOTAL, &(STOCK_COUNT as u32).to_le_bytes());
-        self.write(UNLOCKED, &(unlocked as u32).to_le_bytes());
+    fn publish(&self, table: &[u8], total: usize, unlocked: usize) -> bool {
+        self.write(TABLE, table)
+            && self.write(TOTAL, &(total as u32).to_le_bytes())
+            && self.write(UNLOCKED, &(unlocked as u32).to_le_bytes())
     }
 
     fn install(&self, unlocked: usize) -> Result<Installation, &'static str> {
-        if !self.stock_counts(unlocked) {
-            return Err("unsupported registry counts");
-        }
         let original = self.table()?;
         let station = self.construct(self.station_descriptor(unlocked)?)?;
         let mut published = self.table()?;
@@ -225,12 +252,12 @@ impl<'a> RadioLock<'a> {
         let slot = unlocked * 8;
         published.copy_within(slot..STOCK_COUNT * 8, slot + 8);
         published[slot..slot + 8].copy_from_slice(&(station as u64).to_le_bytes());
-        if !self.write(TABLE, &published)
-            || !self.write(TOTAL, &((STOCK_COUNT + 1) as u32).to_le_bytes())
-            || !self.write(UNLOCKED, &((unlocked + 1) as u32).to_le_bytes())
-        {
-            self.restore_stock(&original, unlocked);
-            return Err("station publication failed, attempted rollback");
+        if !self.publish(&published, STOCK_COUNT + 1, unlocked + 1) {
+            return Err(if self.publish(&original, STOCK_COUNT, unlocked) {
+                "station publication failed, restored stock registry"
+            } else {
+                "station publication and rollback failed"
+            });
         }
         Ok(Installation {
             station,
@@ -248,6 +275,7 @@ impl<'a> RadioLock<'a> {
         let manager = self.manager;
         let mut descriptor = None;
         let mut found_wktt = false;
+        let mut plain = 0;
         let mut highest_order = 0;
         for i in 0..STOCK_COUNT {
             let station = game
@@ -256,24 +284,23 @@ impl<'a> RadioLock<'a> {
             let data = game.ptr(station + 0x360).ok_or("unreadable descriptor")?;
             let key = game.u32(data + 8).ok_or("unreadable station key")?;
             let flags = game.u32(data + 1).ok_or("unreadable flags")?;
-            if game.u8(data) != Some(0x10)
-                || key == STATION_KEY
-                || (i < unlocked && flags & 0x3c != 0)
-            {
+            if game.u8(data) != Some(0x10) || key == STATION_KEY {
                 return Err("unsupported registry identity");
             }
             // Newly unlocked stations can sort before WKTT.
             if key == WKTT_KEY {
-                if found_wktt || i < 20 || i >= unlocked || game.u32(data + 12) != Some(22000) {
+                if found_wktt || i >= unlocked || game.u32(data + 12) != Some(22000) {
                     return Err("unexpected WKTT position, order or duplicate");
                 }
                 found_wktt = true;
             }
             if i < unlocked {
+                // Secret stations can retain their hidden flags after unlock.
+                plain += usize::from(flags & 0x3c == 0);
                 let order = game.u32(data + 12).ok_or("unreadable station order")?;
                 highest_order = highest_order.max(order);
             }
-            if key == SILENT_KEY && flags & 0x3c == 0x10 && game.u32(data + 0x3c) == Some(0) {
+            if key == SILENT_KEY && game.u32(data + 0x3c) == Some(0) {
                 let mut template = Box::new([0; 80]);
                 game.bytes(data, &mut *template)
                     .ok_or("unreadable template")?;
@@ -281,6 +308,9 @@ impl<'a> RadioLock<'a> {
                 template[8..12].copy_from_slice(&STATION_KEY.to_le_bytes());
                 descriptor = Some(template);
             }
+        }
+        if plain < STOCK_UNLOCKED {
+            return Err("missing stock stations");
         }
         if !found_wktt {
             return Err("WKTT missing");

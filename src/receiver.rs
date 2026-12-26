@@ -70,6 +70,19 @@ impl State {
         )
     }
 
+    // The wheel can stay open on a stock station or during a retune.
+    // Only receiver power should dim the tiles.
+    pub fn powered(self) -> bool {
+        match self {
+            Self::Car { car_on, .. } => car_on,
+            Self::Personal {
+                local_on, ped_on, ..
+            } => local_on || ped_on,
+            Self::Speaker(_) => true,
+            _ => false,
+        }
+    }
+
     pub fn gain(self) -> f32 {
         match self {
             Self::Speaker(percent) => f32::from(percent) / 100.0,

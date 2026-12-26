@@ -86,7 +86,7 @@ unsafe extern "C" fn call(
             a[0]
         }
         0x242ecb0 if a == [NEW as u64] => 0,
-        0x12ac20 => 1,
+        0x12ac20 => WHEEL_OPEN.load(SeqCst) as u64,
         _ => return false,
     };
     unsafe { *out = v };
@@ -225,6 +225,10 @@ fn check_label() {
         b"Custom Radio"
     );
 }
+static WHEEL_OPEN: AtomicBool = AtomicBool::new(true);
+// Capture tile, hint background and label opacity for each overlay frame.
+static OPACITY: Mutex<[f32; 3]> = Mutex::new([0.; 3]);
+static HINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static BAR: Mutex<Vec<(f32, f32, f32)>> = Mutex::new(Vec::new());
 static TIME: Mutex<Option<(String, f32, i32)>> = Mutex::new(None);
 static TRACK_TITLE: Mutex<Option<(String, f32, f32)>> = Mutex::new(None);
@@ -243,11 +247,14 @@ unsafe extern "C" fn draw_text(
     _: f32,
     _: f32,
     _: f32,
-    _: f32,
+    alpha: f32,
     align: i32,
 ) {
     let text = unsafe { label.text(128) }.unwrap_or_default();
-    if align == 1 {
+    if align == 0 {
+        OPACITY.lock().unwrap()[2] = alpha;
+        HINTS.lock().unwrap().push(text.to_owned());
+    } else if align == 1 {
         *TRACK_TITLE.lock().unwrap() = Some((text.to_owned(), x, y));
     } else {
         *TIME.lock().unwrap() = Some((text.to_owned(), x, align));
@@ -262,13 +269,18 @@ unsafe extern "C" fn rect(
     _: f32,
     _: f32,
     _: f32,
-    _: f32,
+    alpha: f32,
     _: f32,
 ) {
+    if y > 250. { // Separate shortcut row below the title.
+        OPACITY.lock().unwrap()[1] = alpha;
+        return;
+    }
     if y > 148. {
         BAR.lock().unwrap().push((x, y, w));
         return;
     }
+    OPACITY.lock().unwrap()[0] = alpha;
     if LOGO.fetch_add(1, SeqCst) == 0 {
         POS.lock().unwrap().push(x);
     }
@@ -300,9 +312,10 @@ unsafe extern "C" fn art(
     _: f32,
     _: f32,
     _: f32,
-    _: f32,
+    alpha: f32,
     _: i32,
 ) -> i32 {
+    OPACITY.lock().unwrap()[0] = alpha;
     if (x - 906.).abs() < 0.1
         && (y - 36.).abs() < 0.1
         && (w - 108.).abs() < 0.1
@@ -314,7 +327,9 @@ unsafe extern "C" fn art(
 }
 fn draw(cb: &ModCallbacks) {
     let mut o = dummy_overlay();
+    *OPACITY.lock().unwrap() = [0.; 3];
     BAR.lock().unwrap().clear();
+    HINTS.lock().unwrap().clear();
     *TIME.lock().unwrap() = None;
     *TRACK_TITLE.lock().unwrap() = None;
     o.text = draw_text;

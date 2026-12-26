@@ -67,8 +67,9 @@ dependencies = [
 
 [[package]]
 name = "custom-radio"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
+ "fastrand",
  "image",
  "pengvin-mod",
  "rubato",
@@ -94,6 +95,12 @@ name = "extended"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af9673d8203fcb076b19dfd17e38b3d4ae9f44959416ea532ce72415a6020365"
+
+[[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fdeflate"
@@ -198,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-mod"
-version = "0.3.0"
+version = "0.3.3"
 
 [[package]]
 name = "png"

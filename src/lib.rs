@@ -13,6 +13,7 @@ mod receiver;
 mod station;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -28,6 +29,7 @@ struct Radio {
     host: Host,
     station: station::Station,
     receiver: Receiver,
+    powered: AtomicBool,
     settings: OnceLock<Settings>,
     controls: Mutex<Controls>,
     events: mpsc::Sender<Event>,
@@ -71,6 +73,7 @@ impl NativeMod for Radio {
             host,
             station: station::Station::new(host),
             receiver,
+            powered: AtomicBool::new(false),
             settings: OnceLock::new(),
             controls: Mutex::default(),
             events,
@@ -113,7 +116,16 @@ impl NativeMod for Radio {
         if let Some(settings) = self.settings.get() {
             settings.notify_changes(self.host);
         }
-        station::wheel::draw(surface);
+        station::wheel::draw(surface, self.powered.load(Ordering::Relaxed), || {
+            let settings = self.settings.get()?;
+            let config = self.host.config();
+            config
+                .get_bool(settings.shortcuts)
+                .then(|| station::wheel::Hints {
+                    volume: config.get_int(settings.volume),
+                    shuffle: config.get_bool(settings.shuffle),
+                })
+        });
     }
 
     fn tick(&self, _: u32, _: f64, ready: bool) {
@@ -134,18 +146,28 @@ impl NativeMod for Radio {
             receiver::State::WaitingForPlayer
         };
         station::wheel::report(self.host);
-        station::wheel::set_open(state.can_show_wheel() && self.station.wheel_open());
+        let wheel_open = state.can_show_wheel() && self.station.wheel_open();
+        self.powered.store(state.powered(), Ordering::Relaxed);
+        station::wheel::set_open(wheel_open);
         let time = Instant::now();
-        let shortcuts = state.is_custom_station() && config.get_bool(settings.shortcuts);
-        let speed = self
-            .controls
-            .lock()
-            .map_or(1.0, |mut controls| controls.tick(shortcuts, time));
+        let shortcuts = config.get_bool(settings.shortcuts);
+        let (speed, pending) = self.controls.lock().map_or_else(
+            |_| (1.0, Default::default()),
+            |mut controls| {
+                controls.tick(
+                    state.is_custom_station() && shortcuts,
+                    wheel_open && shortcuts,
+                    time,
+                )
+            },
+        );
+        pending.apply(config, settings);
         let _ = self.events.send(Event::Tick(Tick {
             time,
             state,
             speed,
             volume: config.get_int(settings.volume),
+            shuffle: config.get_bool(settings.shuffle),
             notifications: config.get_bool(settings.notifications),
         }));
     }

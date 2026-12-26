@@ -64,6 +64,7 @@ pub struct Tick {
     pub state: State,
     pub speed: f64,
     pub volume: i64,
+    pub shuffle: bool,
     pub notifications: bool,
 }
 
@@ -183,6 +184,10 @@ impl Player {
 
     fn apply_tick(&mut self, tick: Tick) {
         let previous = self.last_tick.replace(tick);
+        if previous.is_some_and(|last| last.shuffle) != tick.shuffle {
+            self.playlist.set_shuffle(tick.shuffle);
+            self.request_cover();
+        }
         let last_state = previous.map(|tick| tick.state);
         // Walking past a speaker changes its gain almost every tick.
         let still_on_speaker = matches!(
@@ -357,6 +362,7 @@ fn playback_requires_a_fresh_tick_and_scales_speaker_volume() {
         state: State::Speaker(50),
         speed: 1.0,
         volume: 60,
+        shuffle: false,
         notifications: false,
     };
     assert!(tick.should_play(time));

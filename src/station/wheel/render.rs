@@ -37,12 +37,26 @@ pub fn set_progress(progress: Option<NowPlaying>) {
     }
 }
 
-pub(super) fn draw(overlay: &Overlay, tile: Tile) {
+pub struct Hints {
+    pub volume: i64,
+    pub shuffle: bool,
+}
+
+pub(super) fn draw(
+    overlay: &Overlay,
+    tile: Tile,
+    powered: bool,
+    hints: impl FnOnce() -> Option<Hints>,
+) {
     let (rect, clip) = (tile.rect, tile.clip);
+    let alpha = if powered { 1. } else { 0.5 };
     if tile.offset().abs() < SLOT_TOLERANCE {
         let current = PROGRESS.lock().ok().and_then(|p| p.clone());
-        if let Some((progress, title)) = current {
+        if powered && let Some((progress, title)) = current {
             playback_bar(overlay, clip, progress, &title);
+        }
+        if let Some(hints) = hints() {
+            shortcut_bar(overlay, clip, hints, powered);
         }
     }
     let Ok(mut art) = ART.try_lock() else { return };
@@ -64,8 +78,10 @@ pub(super) fn draw(overlay: &Overlay, tile: Tile) {
         clip.w * overlay.width,
         clip.h * overlay.height,
     );
-    if !art.uploaded || !overlay.image_draw_memory(COVER_KEY, x, y, w, h, [1.; 4], false) {
-        logo(overlay, x, y, w, h);
+    if !art.uploaded
+        || !overlay.image_draw_memory(COVER_KEY, x, y, w, h, [1., 1., 1., alpha], false)
+    {
+        logo(overlay, x, y, w, h, alpha);
         LOGO_DRAWN.store(true, Ordering::Release);
     } else {
         COVER_DRAWN.store(true, Ordering::Release);
@@ -108,6 +124,69 @@ fn fit_title(title: &str, width: f32, measure: impl Fn(&str) -> f32) -> Cow<'_, 
     Cow::Owned(format!("{}...", title[..start].trim_end()))
 }
 
+// Keep the shortcut row below the clock and title, including between tracks.
+fn shortcut_bar(overlay: &Overlay, clip: Rect, hints: Hints, powered: bool) {
+    let scale = clip.w * overlay.width / 612.;
+    let (_, line) = overlay.measure("0:00 / 0:00", scale);
+    let top = (clip.y + clip.h) * overlay.height + 83. * scale + 2. * line;
+    let volume = format!("Volume {}%", hints.volume);
+    // Keep the labels legible against bright scenery when the radio is off.
+    let (text, background) = if powered { (1., 0.88) } else { (0.8, 0.5) };
+    let gold = [1., 0.78, 0.29, text];
+    let white = [1., 1., 1., text];
+    let labels = [
+        ("D-pad Left", gold, 0.),
+        ("+ Up/Down", gold, 20.),
+        (volume.as_str(), white, 7.),
+        ("+ Menu", gold, 20.),
+        (
+            if hints.shuffle {
+                "Shuffle ON"
+            } else {
+                "Shuffle OFF"
+            },
+            white,
+            7.,
+        ),
+    ];
+    let pad = 14. * scale;
+    let available = (clip.w * overlay.width).min(overlay.width);
+    let mut font = scale;
+    for _ in 0..3 {
+        let sizes = labels.map(|(label, _, _)| overlay.measure(label, font));
+        let height = sizes.iter().map(|s| s.1).fold(0., f32::max) + 10. * scale;
+        let width = labels
+            .iter()
+            .zip(sizes)
+            .fold(2. * pad, |w, ((_, _, gap), (text, _))| {
+                w + gap * scale + text
+            });
+        if width > available {
+            font *= 0.98 * available / width;
+            continue;
+        }
+        let x = (clip.x + clip.w * 0.5) * overlay.width - width * 0.5;
+        if x < 0. || x + width > overlay.width || top + height > overlay.height {
+            return;
+        }
+        overlay.rect(
+            x,
+            top,
+            width,
+            height,
+            [0.04, 0.03, 0.09, background],
+            height * 0.5,
+        );
+        let mut left = x + pad;
+        for ((label, color, gap), (w, h)) in labels.into_iter().zip(sizes) {
+            left += gap * scale;
+            overlay.text(left, top + (height - h) * 0.5, label, font, color, 0);
+            left += w;
+        }
+        break;
+    }
+}
+
 fn playback_bar(overlay: &Overlay, clip: Rect, progress: Progress, title: &str) {
     let label = time_label(progress);
     let scale = clip.w * overlay.width / 612.;
@@ -147,10 +226,10 @@ fn playback_bar(overlay: &Overlay, clip: Rect, progress: Progress, title: &str) 
 }
 
 // Original pixel lettering and sunset stripes, scalable even without textures.
-fn logo(overlay: &Overlay, x: f32, y: f32, w: f32, h: f32) {
-    let ink = [0.06, 0.04, 0.16, 1.];
-    let gold = [1., 0.78, 0.29, 1.];
-    let pink = [1., 0.17, 0.5, 1.];
+fn logo(overlay: &Overlay, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let ink = [0.06, 0.04, 0.16, alpha];
+    let gold = [1., 0.78, 0.29, alpha];
+    let pink = [1., 0.17, 0.5, alpha];
     overlay.rect(x, y, w, h, ink, w * 0.12);
     let unit = w / 21.;
     for (i, len) in [7., 13., 17., 17., 13., 7.].into_iter().enumerate() {
@@ -178,7 +257,7 @@ fn logo(overlay: &Overlay, x: f32, y: f32, w: f32, h: f32) {
                         y + (7 + row) as f32 * h / 21.,
                         unit + 0.25,
                         h / 21. + 0.25,
-                        [1., 0.98, 0.91, 1.],
+                        [1., 0.98, 0.91, alpha],
                         0.,
                     );
                 }

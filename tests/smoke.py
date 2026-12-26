@@ -13,25 +13,21 @@ SDK = ROOT.parent / "PengVIn/crates/pengvin-mod"
 
 
 def build_host(tmp):
-    # Reuse the SDK's private mock table without modifying the checkout.
-    src = tmp / "src"
-    shutil.copytree(SDK / "src", src)
-    lib = src / "lib.rs"
-    anchor = "mod tests {"
-    code = lib.read_text()
-    if code.count(anchor) != 1:
-        raise RuntimeError(f"Expected one test module in {lib}")
-    lib.write_text(code.replace(anchor, anchor + '\n    include!("radio_smoke.rs");'))
-
+    sdk = tmp / "libpengvin_mod.rlib"
+    subprocess.run(
+        ["rustc", "--edition=2024", "--crate-name=pengvin_mod", "--crate-type=rlib",
+         SDK / "src/lib.rs", "-o", sdk], check=True,
+    )
+    fixture = (ROOT / "tests/mock_host.rs.inc").read_text()
     smoke = (ROOT / "tests/radio_smoke.rs.inc").read_text()
     wheel = (ROOT / "tests/wheel_mock.rs.inc").read_text()
-    (src / "radio_smoke.rs").write_text(smoke.replace("// WHEEL_MOCK", wheel))
+    (tmp / "radio_smoke.rs").write_text(fixture + smoke.replace("// WHEEL_MOCK", wheel))
     checks = "".join(f"put(BASE+{addr}, &{list(data)});\n" for addr, data in signatures())
-    (src / "checks.rs").write_text("{\n" + checks + "}")
+    (tmp / "checks.rs").write_text("{\n" + checks + "}")
 
     subprocess.run(
-        ["rustc", "--edition=2024", "--test", lib, "-o", tmp / "host"],
-        env=dict(os.environ, CARGO_MANIFEST_DIR=str(SDK)),
+        ["rustc", "--edition=2024", "--test", tmp / "radio_smoke.rs",
+         "--extern", f"pengvin_mod={sdk}", "-o", tmp / "host"],
         check=True,
     )
 
@@ -63,9 +59,9 @@ def main():
         generate_tracks(tmp)
         build_host(tmp)
         shutil.copy(ROOT / "target/release/libcustom_radio.so", tmp)
-        for unlocked in (22, 23, 24):
-            print(f"Testing {unlocked} unlocked stations", flush=True)
-            env = dict(os.environ, RADIO_TEST_UNLOCKED=str(unlocked))
+        for minor, unlocked in [(4, 22), (5, 23), (6, 24), (7, 22), (8, 23), (9, 24)]:
+            print(f"Testing ABI 1.{minor} with {unlocked} unlocked stations", flush=True)
+            env = dict(os.environ, RADIO_TEST_ABI=str(minor), RADIO_TEST_UNLOCKED=str(unlocked))
             subprocess.run(
                 ["./host", "radio_smoke", "--nocapture"], cwd=tmp, env=env, check=True, timeout=20
             )

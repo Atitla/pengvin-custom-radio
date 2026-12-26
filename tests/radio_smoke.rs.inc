@@ -1,4 +1,4 @@
-// Compiled inside a temporary copy of pengvin-mod's test module by smoke.py.
+// Compiled with the SDK host fixture by smoke.py.
 #[test]
 fn radio_smoke() {
     use std::{
@@ -175,6 +175,10 @@ fn radio_smoke() {
     static SHORTCUTS: AtomicUsize = AtomicUsize::new(0);
     static NOTIFICATIONS: AtomicBool = AtomicBool::new(false);
     const NOTIFICATIONS_ID: u32 = 3;
+    const SHORTCUTS_ID: u32 = 4;
+    const SHUFFLE_ID: u32 = 5;
+    static SHUFFLE: AtomicBool = AtomicBool::new(false);
+    static VOLUME: AtomicUsize = AtomicUsize::new(60);
     unsafe extern "C" fn binding(
         _: usize,
         id: u32,
@@ -232,7 +236,14 @@ fn radio_smoke() {
                 NOTIFICATIONS.store(default, SeqCst);
                 return NOTIFICATIONS_ID;
             }
-            Some("dpad_shortcuts") => SHORTCUTS.store(default as usize, SeqCst),
+            Some("dpad_shortcuts") => {
+                SHORTCUTS.store(default as usize, SeqCst);
+                return SHORTCUTS_ID;
+            }
+            Some("shuffle") => {
+                SHUFFLE.store(default, SeqCst);
+                return SHUFFLE_ID;
+            }
             _ => (),
         }
         1
@@ -252,10 +263,29 @@ fn radio_smoke() {
         2
     }
     extern "C" fn enabled(_: usize, id: u32) -> bool {
-        id != NOTIFICATIONS_ID || NOTIFICATIONS.load(SeqCst)
+        match id {
+            NOTIFICATIONS_ID => NOTIFICATIONS.load(SeqCst),
+            SHORTCUTS_ID => SHORTCUTS.load(SeqCst) != 0,
+            SHUFFLE_ID => SHUFFLE.load(SeqCst),
+            _ => true,
+        }
+    }
+    extern "C" fn set_bool(_: usize, id: u32, value: bool) -> bool {
+        if id != SHUFFLE_ID {
+            return false;
+        }
+        SHUFFLE.store(value, SeqCst);
+        true
     }
     extern "C" fn volume(_: usize, _: u32) -> i64 {
-        60
+        VOLUME.load(SeqCst) as i64
+    }
+    extern "C" fn set_int(_: usize, id: u32, value: i64) -> bool {
+        if id != 2 || !(0..=100).contains(&value) {
+            return false;
+        }
+        VOLUME.store(value as usize, SeqCst);
+        true
     }
     unsafe extern "C" fn open(_: usize, rate: u32, channels: u16, gain: f32) -> u32 {
         let valid = rate == 48000 && channels == 2 && gain == 0.6;
@@ -312,6 +342,17 @@ fn radio_smoke() {
     }
     let log = MockLog::new();
     let mut host = mock_host_api(&log);
+    let minor = std::env::var("RADIO_TEST_ABI").unwrap();
+    host.size = match minor.as_str() {
+        "4" => std::mem::offset_of!(HostApi, register_command),
+        "5" => std::mem::offset_of!(HostApi, title_dir),
+        "6" => std::mem::offset_of!(HostApi, phone),
+        "7" => std::mem::offset_of!(HostApi, files),
+        "8" => std::mem::offset_of!(HostApi, calls),
+        "9" => size_of::<HostApi>(),
+        _ => panic!("unsupported test ABI"),
+    } as u32;
+    assert_eq!(std::mem::offset_of!(HostApi, register_command), 1216);
     let unlocked: usize = std::env::var("RADIO_TEST_UNLOCKED").unwrap().parse().unwrap();
     UNLOCKED.store(unlocked, SeqCst);
     setup();
@@ -328,6 +369,8 @@ fn radio_smoke() {
     host.config.register_int = integer;
     host.config.get_bool = enabled;
     host.config.get_int = volume;
+    host.config.set_int = set_int;
+    host.config.set_bool = set_bool;
     host.actions.register = register;
     host.actions_ext.get_binding = binding;
     host.actions_ext.format_binding = display;
@@ -430,6 +473,10 @@ fn radio_smoke() {
         draw(&cb);
         assert!(LOGO.load(SeqCst) > 30);
         assert_eq!(ART.load(SeqCst), 0);
+        let opacity = || *OPACITY.lock().unwrap();
+        let dimmed = [0.5, 0.5, 0.8];
+        let normal = [1., 0.88, 1.];
+        assert_eq!(opacity(), dimmed);
         check_scroll(&cb);
         assert_eq!(SAMPLES.load(SeqCst), 0);
 
@@ -464,6 +511,7 @@ fn radio_smoke() {
         // Audio and the progress bar work while track announcements are muted.
         assert!(TITLES.lock().unwrap().is_empty());
         draw(&cb);
+        assert_eq!(opacity(), normal);
         let bar = BAR.lock().unwrap().clone();
         assert_eq!(bar.len(), 3);
         assert!((bar[0].0 + bar[0].2 / 2. - 960.).abs() < 0.1);
@@ -477,6 +525,64 @@ fn radio_smoke() {
         assert_eq!(title, "0 L'ete a Liege");
         assert!((center - 960.).abs() < 0.1);
         assert!(top > bar[0].1 + 26.); // 16 px text and 10 px vertical padding
+        let sample = |buttons| {
+            let mut pad = Pad {
+                buttons,
+                ..Pad::default()
+            };
+            unsafe { cb.on_gamepad.unwrap()(cb.user, 0, true, &mut pad) }
+        };
+        let left = input::PAD_DPAD_LEFT;
+        let up = input::PAD_DPAD_UP;
+        let down = input::PAD_DPAD_DOWN;
+        let menu = input::PAD_MENU;
+        let hints = || HINTS.lock().unwrap().clone();
+        assert_eq!(hints(), ["D-pad Left", "+ Up/Down", "Volume 60%", "+ Menu", "Shuffle OFF"]);
+        assert_eq!(sample(left), 0);
+        assert_eq!(sample(left | up), up);
+        tick(Car, 2);
+        draw(&cb);
+        assert_eq!(volume(0, 2), 65);
+        assert_eq!(GAIN.load(SeqCst), 65);
+        assert_eq!(hints()[2], "Volume 65%");
+        assert_eq!(sample(left | down), down);
+        tick(Car, 2);
+        assert_eq!(volume(0, 2), 60);
+        assert_eq!(GAIN.load(SeqCst), 60);
+        assert_eq!(sample(left | menu), menu);
+        tick(Car, 1);
+        assert_eq!(sample(left | menu), menu);
+        assert_eq!(sample(menu), menu); // Release Left first without opening Pause.
+        assert_eq!(sample(0), 0);
+        tick(Car, 2);
+        draw(&cb);
+        assert_eq!(hints()[4], "Shuffle ON");
+        assert_eq!(TRACK_TITLE.lock().unwrap().as_ref().unwrap().0, title);
+        assert_eq!(CLOSED.load(SeqCst), 0);
+        // The settings menu can change either value independently.
+        SHUFFLE.store(false, SeqCst);
+        VOLUME.store(100, SeqCst);
+        draw(&cb);
+        assert_eq!(hints()[4], "Shuffle OFF");
+        assert_eq!(sample(left), 0);
+        assert_eq!(sample(left | up), up);
+        tick(Car, 1);
+        assert_eq!(volume(0, 2), 100);
+        VOLUME.store(60, SeqCst);
+        for (open, enabled) in [(false, true), (true, false)] {
+            WHEEL_OPEN.store(open, SeqCst);
+            SHORTCUTS.store(enabled as usize, SeqCst);
+            tick(Car, 1);
+            draw(&cb);
+            assert!(hints().is_empty());
+            assert_eq!(sample(left), 0);
+            assert_eq!(sample(left | menu | down), 0);
+            assert_eq!(sample(0), 0);
+        }
+        SHORTCUTS.store(1, SeqCst);
+        tick(Car, 1);
+        draw(&cb);
+        assert_eq!(hints()[2], "Volume 60%");
         // Reload a save with no unlocks and return to the newer one. The
         // original installation snapshot must not constrain the live index.
         if unlocked > 22 {
@@ -534,6 +640,10 @@ fn radio_smoke() {
         assert!(TIME.lock().unwrap().is_none());
         assert!(TRACK_TITLE.lock().unwrap().is_none());
         assert!(BAR.lock().unwrap().is_empty());
+        assert!(hints().is_empty());
+        assert_eq!(sample(left), 0);
+        assert_eq!(sample(left | menu | up), 0);
+        assert_eq!(sample(0), 0);
         put(tile_x, &1030f32.to_le_bytes());
         for state in [
             Off,
@@ -548,6 +658,12 @@ fn radio_smoke() {
             tick(state, 4);
             assert_eq!(PAUSED.load(SeqCst), 1);
             draw(&cb);
+            match state {
+                Off | OffWithIndex | OnFoot | NoReceiver => assert_eq!(opacity(), dimmed),
+                Stock | CarRetuning | WrongKey => assert_eq!(opacity(), normal),
+                GamePaused => assert_eq!(opacity(), [0.; 3]),
+                _ => unreachable!(),
+            }
             assert!(TIME.lock().unwrap().is_none());
             assert!(TRACK_TITLE.lock().unwrap().is_none());
             assert!(BAR.lock().unwrap().is_empty());
@@ -575,6 +691,7 @@ fn radio_smoke() {
             tick(state, 5);
             assert_eq!(PAUSED.load(SeqCst), 0, "source {state:?}");
             draw(&cb);
+            assert_eq!(opacity(), normal);
             assert!(TIME.lock().unwrap().is_some());
             assert_eq!(TRACK_TITLE.lock().unwrap().as_ref().unwrap().0, "0 L'ete a Liege");
         }
@@ -601,14 +718,6 @@ fn radio_smoke() {
         assert!(TITLES.lock().unwrap().is_empty());
         NOTIFICATIONS.store(true, SeqCst);
         tick(Car, 4);
-        let sample = |buttons| {
-            let mut pad = Pad {
-                buttons,
-                ..Pad::default()
-            };
-            unsafe { cb.on_gamepad.unwrap()(cb.user, 0, true, &mut pad) }
-        };
-        let left = input::PAD_DPAD_LEFT;
         for face in [input::PAD_X, input::PAD_B] {
             assert_eq!(sample(face), 0);
             assert_eq!(sample(face | left), 0);
@@ -626,9 +735,20 @@ fn radio_smoke() {
         assert_eq!(sample(left), 0);
         assert_eq!(sample(left | input::PAD_B), input::PAD_B);
         assert_eq!(sample(0), 0);
+        let mut checked_cover = false;
         for _ in 0..24 {
             tick(Car, 1);
             draw(&cb);
+            if !checked_cover && ART.load(SeqCst) != 0 {
+                // Power off with the same cover still uploaded and index retained.
+                assert_eq!(opacity(), normal);
+                let before = ART.load(SeqCst);
+                tick(OffWithIndex, 1);
+                draw(&cb);
+                assert!(ART.load(SeqCst) > before);
+                assert_eq!(opacity(), dimmed);
+                checked_cover = true;
+            }
         }
         assert!(ART.load(SeqCst) > 0, "{:?}", log.entries());
         let titles = TITLES.lock().unwrap().clone();
@@ -669,6 +789,52 @@ fn radio_smoke() {
     assert_eq!(snapshot(), original);
     assert_eq!(OPENED.load(SeqCst), CLOSED.load(SeqCst));
     assert_eq!(FLUSHED.load(SeqCst), CLOSED.load(SeqCst) + 3);
+
+    // A full stock rebuild can happen on a save change. A station still
+    // present in a partially updated table must never be inserted twice.
+    *SCENARIO.lock().unwrap() = Off;
+    assert!(unsafe { entry(&host, &mut cb) });
+    unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
+    let published = snapshot();
+    num(MANAGER + 0x840, 141);
+    num(MANAGER + 0x964, unlocked as u32);
+    let partial = snapshot();
+    unsafe { cb.tick.unwrap()(cb.user, 1, 0.02, true) };
+    assert_eq!(snapshot(), partial);
+    for frame in 2..=9 {
+        put(MANAGER, &original);
+        unsafe { cb.tick.unwrap()(cb.user, frame, 0.02, true) };
+        if frame < 9 {
+            assert_eq!(snapshot(), published);
+        } else {
+            assert_eq!(snapshot(), original, "allocation limit");
+        }
+    }
+    unsafe { cb.shutdown.unwrap()(cb.user) };
+
+    // An unlocked template can lose its hidden flag, and extra unlocked
+    // stations can retain theirs. Keep the 22 ordinary stations intact.
+    if unlocked >= 23 {
+        let flags = |i: usize| BASE + 0x18000 + i * 0x500 + 0x401;
+        put(flags(32), &[0]);
+        put(flags(22), &[16]);
+        assert!(unsafe { entry(&host, &mut cb) });
+        unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
+        assert_eq!(snapshot(), published);
+        unsafe { cb.shutdown.unwrap()(cb.user) };
+        assert_eq!(snapshot(), original);
+        put(flags(32), &[16]);
+        put(flags(22), &[0]);
+    }
+
+    for offset in [0x40, 0x840, 0x964] {
+        assert!(unsafe { entry(&host, &mut cb) });
+        unsafe { cb.tick.unwrap()(cb.user, 0, 0.02, true) };
+        FAIL.store(MANAGER + offset, SeqCst);
+        unsafe { cb.shutdown.unwrap()(cb.user) };
+        assert_eq!(snapshot(), published, "shutdown rollback");
+        put(MANAGER, &original);
+    }
 
     // A changed hidden slot also invalidates the snapshot, even if ours is intact.
     *SCENARIO.lock().unwrap() = Off;

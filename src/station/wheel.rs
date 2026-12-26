@@ -14,7 +14,7 @@ use pengvin_mod::{Host, LogLevel, hooks::Regs, overlay::Overlay};
 
 use super::{HOOK_GATE, LIVE};
 pub(super) use layout::set_visible_stations;
-pub use render::{publish, set_progress};
+pub use render::{Hints, publish, set_progress};
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct Rect {
@@ -188,17 +188,22 @@ pub(super) unsafe extern "C" fn after_layout(_: usize, _: *mut Regs) {
     });
 }
 
-pub fn draw(overlay: &Overlay) {
+fn visible_tile() -> Option<Tile> {
     if HOOK_GATE.load(Ordering::Acquire) == 0 || !OPEN.load(Ordering::Acquire) {
-        return;
+        return None;
     }
-    let Some(tile) = TRACKING.lock().ok().and_then(|state| state.last) else {
-        return;
-    };
-    if !tile.intersects() || tile.at.elapsed() > Duration::from_millis(200) {
-        return;
+    let tile = TRACKING.lock().ok()?.last?;
+    (tile.intersects() && tile.at.elapsed() <= Duration::from_millis(200)).then_some(tile)
+}
+
+pub fn centered() -> bool {
+    visible_tile().is_some_and(|tile| tile.offset().abs() < SLOT_TOLERANCE)
+}
+
+pub fn draw(overlay: &Overlay, powered: bool, hints: impl FnOnce() -> Option<Hints>) {
+    if let Some(tile) = visible_tile() {
+        render::draw(overlay, tile, powered, hints);
     }
-    render::draw(overlay, tile);
 }
 
 #[cfg(test)]
